@@ -154,6 +154,11 @@ def validate_recipe(value):
         value["num_train_steps"] >= 10 and value["batch_size"] % value["num_gpus"] == 0,
         "Invalid formal steps / global batch / GPU count",
     )
+    if "warmup_steps" in value:
+        require(
+            type(value["warmup_steps"]) is int and 0 < value["warmup_steps"] < value["num_train_steps"],
+            "Warmup steps must be a positive integer smaller than num_train_steps",
+        )
     require(type(value["num_workers"]) is int and value["num_workers"] >= 0, "Invalid workers")
     if value.get("checkpoint_steps") is not None:
         value["checkpoint_steps"] = list(parse_checkpoint_steps(value["checkpoint_steps"], value["num_train_steps"]))

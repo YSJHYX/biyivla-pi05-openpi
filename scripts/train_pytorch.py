@@ -175,13 +175,13 @@ def _mean_loss_for_logging(loss: torch.Tensor, *, distributed: bool, world_size:
     return log_loss.item()
 
 
-def save_checkpoint(model, optimizer, global_step, config, is_main, data_config):
+def save_checkpoint(model, optimizer, global_step, config, is_main, data_config, *, validation_state=None, force=False):
     """Save a checkpoint with model state, optimizer state, and metadata."""
     if not is_main:
         return
 
     # Only save if it's time to save or if it's the final step
-    if _should_save_checkpoint(
+    if force or _should_save_checkpoint(
         global_step, config.num_train_steps, config.save_interval, getattr(config, "checkpoint_steps", None)
     ):
         # Create temporary directory for atomic checkpoint saving
@@ -206,6 +206,8 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
             "config": dataclasses.asdict(config),
             "timestamp": time.time(),
         }
+        if validation_state is not None:
+            metadata["validation_state"] = validation_state
         torch.save(metadata, tmp_ckpt_dir / "metadata.pt")
 
         # save norm stats
@@ -245,7 +247,7 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
             wandb.log(payload, step=global_step)
 
 
-def load_checkpoint(model, optimizer, checkpoint_dir, device):
+def load_checkpoint(model, optimizer, checkpoint_dir, device, *, validation_state=None):
     """Load the latest checkpoint and return the global step."""
     checkpoint_steps = [
         int(d.name)
@@ -301,6 +303,8 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
         logging.info("Loading metadata...")
         metadata = torch.load(ckpt_dir / "metadata.pt", map_location=device, weights_only=False)
         global_step = metadata.get("global_step", latest_step)
+        if validation_state is not None:
+            validation_state.update(metadata.get("validation_state") or {})
         del metadata
         torch.cuda.empty_cache()
         gc.collect()
@@ -364,6 +368,8 @@ def train_loop(config: _config.TrainConfig):
         config, checkpoint_steps=parse_checkpoint_steps(config.checkpoint_steps, config.num_train_steps)
     )
     use_ddp, local_rank, device = setup_ddp()
+    if config.validation_data_root is not None and use_ddp:
+        raise ValueError("Full held-out validation currently requires the single-GPU training entrypoint")
     is_main = (not use_ddp) or (dist.get_rank() == 0)
     set_seed(config.seed, local_rank)
 
@@ -372,6 +378,10 @@ def train_loop(config: _config.TrainConfig):
     if config.resume:
         # Find checkpoint directory based on experiment name
         exp_checkpoint_dir = config.checkpoint_dir
+        if config.validation_data_root is not None:
+            from scripts.biyi.validation import ensure_validation_run_can_resume
+
+            ensure_validation_run_can_resume(exp_checkpoint_dir)
         if exp_checkpoint_dir.exists():
             # Use validation to find the latest working checkpoint
             latest_step = get_latest_checkpoint_step(exp_checkpoint_dir)
@@ -413,6 +423,16 @@ def train_loop(config: _config.TrainConfig):
 
     # Pass the original batch size to data loader - it will handle DDP splitting internally
     loader, data_config = build_datasets(config)
+    validation_loader, validation_identity = None, None
+    validation_steps = set()
+    validation_state_payload = {}
+    if config.validation_data_root is not None:
+        from scripts.biyi.validation import build_validation_loader
+        from scripts.biyi.validation import validate_schedule
+
+        validation_steps = validate_schedule(config, len(loader))
+        validation_loader, validation_identity = build_validation_loader(config, data_config)
+        logging.info("Full held-out validation: %s", validation_identity)
     train_frames = None
     if config.name == "pi05_biyi_stage1":
         from scripts.biyi.training_metrics import train_frame_count
@@ -541,8 +561,20 @@ def train_loop(config: _config.TrainConfig):
     # Load checkpoint if resuming
     global_step = 0
     if resuming:
-        global_step = load_checkpoint(model, optim, config.checkpoint_dir, device)
+        global_step = load_checkpoint(
+            model, optim, config.checkpoint_dir, device, validation_state=validation_state_payload
+        )
         logging.info(f"Resumed training from step {global_step}")
+
+    from scripts.biyi.validation import EarlyStoppingState
+
+    validation_state = EarlyStoppingState(**validation_state_payload)
+    if validation_loader is not None and resuming and validation_state.best_step is not None:
+        from scripts.biyi.validation import publish_best
+
+        publish_best(config.checkpoint_dir, validation_state)
+    if validation_loader is not None and validation_state.stopped:
+        raise ValueError("This run already stopped early; start a new experiment to change its policy")
 
     def lr_schedule(step: int):
         if step < warmup_steps:
@@ -581,7 +613,8 @@ def train_loop(config: _config.TrainConfig):
         else None
     )
 
-    while global_step < config.num_train_steps:
+    stop_requested = False
+    while global_step < config.num_train_steps and not stop_requested:
         # Set the starting epoch; TorchDataLoader advances it after each full pass.
         if use_ddp and hasattr(loader, "set_epoch"):
             loader.set_epoch(global_step // len(loader))
@@ -701,8 +734,68 @@ def train_loop(config: _config.TrainConfig):
                 infos = []  # Reset stats collection
 
             global_step += 1
+            new_best = False
+            if validation_loader is not None and global_step in validation_steps:
+                from scripts.biyi.training_metrics import append_metrics
+                from scripts.biyi.validation import evaluate_full_dataset
+
+                metrics = evaluate_full_dataset(
+                    model,
+                    validation_loader,
+                    device,
+                    expected_samples=validation_identity["samples"],
+                    seed=config.validation_seed,
+                )
+                new_best = validation_state.update(
+                    metrics,
+                    global_step,
+                    patience=config.early_stopping_patience,
+                    min_delta=config.early_stopping_min_delta,
+                )
+                stop_requested = validation_state.stopped
+                payload = {f"validation/{key}": value for key, value in metrics.items()}
+                payload.update(
+                    {
+                        "step": global_step,
+                        "validation/episodes": validation_identity["episodes"],
+                        "validation/frame_stride": config.validation_frame_stride,
+                        "validation/best_loss": validation_state.best_loss,
+                        "validation/bad_checks": validation_state.bad_checks,
+                        "validation/early_stopped": stop_requested,
+                    }
+                )
+                append_metrics(config.checkpoint_dir / "validation_metrics.jsonl", payload)
+                if config.wandb_enabled:
+                    wandb.log(payload, step=global_step)
+                logging.info("Full validation at step %d: %s", global_step, payload)
             # Save checkpoint using the new mechanism
-            save_checkpoint(model, optim, global_step, config, is_main, data_config)
+            save_checkpoint(
+                model,
+                optim,
+                global_step,
+                config,
+                is_main,
+                data_config,
+                validation_state=validation_state.to_dict() if validation_loader is not None else None,
+                force=validation_loader is not None and global_step in validation_steps,
+            )
+            if new_best:
+                from scripts.biyi.validation import publish_best
+
+                publish_best(config.checkpoint_dir, validation_state)
+            if (
+                validation_loader is not None
+                and global_step in validation_steps
+                and config.validation_checkpoint_keep is not None
+            ):
+                from scripts.biyi.validation import retain_validation_checkpoints
+
+                retain_validation_checkpoints(
+                    config.checkpoint_dir,
+                    validation_state,
+                    keep=config.validation_checkpoint_keep,
+                    final=stop_requested or global_step == config.num_train_steps,
+                )
 
             # Update progress bar
             if pbar is not None:
@@ -710,6 +803,14 @@ def train_loop(config: _config.TrainConfig):
                 pbar.set_postfix(
                     {"loss": f"{loss.item():.4f}", "lr": f"{optim.param_groups[0]['lr']:.2e}", "step": global_step}
                 )
+            if stop_requested:
+                logging.info(
+                    "Early stopping at step %d; best step=%s loss=%s",
+                    global_step,
+                    validation_state.best_step,
+                    validation_state.best_loss,
+                )
+                break
 
     # Close progress bar
     if pbar is not None:

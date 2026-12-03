@@ -282,7 +282,8 @@ bash scripts/biyi/train_pi05_stage1.sh train --dry-run \
 - The direct `scripts/train_pytorch.py CONFIG` entry also accepts
   `--checkpoint_step 500, 1000, 1500, 1987` or the canonical
   `--checkpoint-steps 500 1000 1500 1987`. Use the formal launcher for the
-  complete frozen run provenance and automatic 10% warmup/decay configuration.
+  complete frozen run provenance and warmup/decay configuration. Warmup defaults
+  to 10%; set `BIYI_WARMUP_STEPS` to use explicit steps instead.
 - The save list does not set training duration. At 150,000 training frames and
   global batch 128, 1.2 equivalent epochs are about 1407 steps. For that case use
   `--num-train-steps 1407 --checkpoint_step 500, 1000, 1407`.
@@ -295,3 +296,117 @@ they retain template values only for preview. Actual preflight/train always
 require metadata and resolve it before constructing the frozen run manifest.
 Actual formal preflight still verifies the full dataset lock, matching norm
 stats, source commit, base weights, storage, credentials, and GPU smoke.
+
+## Full validation and early stopping (single GPU)
+
+The PyTorch trainer can evaluate a held-out LeRobot split and stop after repeated
+validation checks without a meaningful loss improvement. Both split roots must
+contain the TestVLA `split_manifest.json`; source episode IDs must be disjoint.
+Validation reuses the training split's normalization statistics. An optional
+per-episode frame stride reduces the evaluation grid while covering every episode.
+
+For the task-1 split with 500 training episodes (399,546 starting frames) and
+100 validation episodes (77,816 starting frames), use these settings after
+sourcing the machine's normal environment:
+
+```bash
+export BIYI_DATASET_LOCAL_ROOT=/path/to/task1_split/train
+export BIYI_VAL_DATASET_LOCAL_ROOT=/path/to/task1_split/val
+unset BIYI_TRAIN_EPISODES
+export BIYI_VAL_EPISODES=100
+export BIYI_MAX_EPOCHS=3
+export BIYI_BATCH_SIZE=16
+export BIYI_NUM_GPUS=1
+export BIYI_NUM_TRAIN_STEPS=74913
+export BIYI_WARMUP_STEPS=1000
+export BIYI_VAL_BATCH_SIZE=16
+export BIYI_VAL_FRAME_STRIDE=16
+export BIYI_VAL_KEEP_CHECKPOINTS=3
+export BIYI_EARLY_STOP_PATIENCE=3
+export BIYI_EARLY_STOP_MIN_DELTA=0.0001
+export BIYI_VALIDATION_STEPS=12486,24971,37457,49942,62428,74913
+export BIYI_CHECKPOINT_STEPS="$BIYI_VALIDATION_STEPS"
+export BIYI_SAVE_INTERVAL=74913
+export BIYI_EXP_NAME=pi05_biyi_task1_bs16_ep3_es_v1
+
+bash scripts/biyi/train_pi05_stage1.sh train --dry-run
+```
+
+The existing formal prerequisites still apply: frozen dataset inventory,
+normalization fitted on the 500 training episodes, a clean committed source tree,
+batch-16 GPU memory smoke, storage checks, and W&B authentication. Replace
+`--dry-run` with the normal preflight/train workflow after preparation.
+
+This example uses the native OpenPI `CosineDecaySchedule` default of 1,000
+warmup steps, followed by cosine decay to the declared final training step.
+The formal launcher freezes the explicit warmup in the recipe and passes the
+same value to the trainer and preflight. Without `BIYI_WARMUP_STEPS`, historical
+formal recipes retain their 10% warmup behavior. Smoke runs retain their short
+independent schedule. Valid explicit values are positive integers below the
+total number of training steps.
+
+A training sample is a starting frame and its 50-step action chunk. Starting
+frames have stride 1; the chunk length does not divide the dataset size.
+At batch 16 with `drop_last=True`, each epoch has 24,971 optimizer iterations.
+Each subsequent epoch reshuffles the same training set, sampling without
+replacement within a pass and reusing data across passes. Ten starting frames
+are omitted per pass. Three epochs is a maximum; early stopping can finish sooner.
+
+Every listed validation step covers all 100 episodes. Within each episode,
+starting frames 0, 16, 32, ... select full 50-step action chunks; the chunk itself
+is not downsampled. This gives 4,910 chunks from the 77,816 source frames, in
+307 batches; the final batch contains 14 samples. With stride 1, every starting
+frame is evaluated as before.
+Evaluation uses `model.eval()`, no training image augmentation, and fixed seed 42
+while preserving the training RNG state. The monitored score is the
+sample-weighted mean flow-matching loss. This is an offline loss metric;
+robot task success still requires rollout evaluation.
+
+An improvement of at least 0.0001 resets the early-stop counter. Three
+consecutive checks without that improvement stop training. Independently,
+every new lowest loss selects a best checkpoint, including smaller improvements.
+A complete checkpoint is saved at each validation step before publishing the
+relative `best` symlink and `best_checkpoint.json` in the experiment directory.
+At completion, keep three evaluated checkpoints: best and one on each side; at
+a boundary, fill from the available side. While training, also keep the two latest
+checkpoints so a later best still has its predecessor and resume stays possible.
+This temporarily retains at most five checkpoints. Pruning stays within the
+experiment directory and happens after all retained checkpoints are complete.
+`checkpoint_selection.json` records final selection and the complete stop state;
+it prevents accidental resume after completion even if the stop checkpoint
+is outside the final selection. Omitting `BIYI_VAL_KEEP_CHECKPOINTS` retains all
+evaluated checkpoints as before.
+`validation_metrics.jsonl` records each check. The checkpoint's `metadata.pt`
+stores the best loss, patience counter, and history, so resume restores the
+early-stopping state. A run that already stopped early requires a new experiment
+to change its policy.
+
+Validation currently supports a single GPU. With validation disabled, existing
+training schedules and distributed training continue to use their normal path.
+
+### Early-stopping smoke
+
+The `local-smoke`, `gpu-smoke`, and `h20-smoke` profiles now run the early-stop
+control-flow smoke before the normal model smoke. Dry runs do not execute it.
+It runs the actual training loop, evaluator, checkpoint saving, best selection,
+pruning, and finished-run resume guard with a synthetic one-parameter model and
+an exact validation-loss plateau. Patience 3 must stop after validation 4, before
+the eight-step budget, and retain exactly three complete checkpoints.
+This fixture does not establish pi05 memory capacity or task accuracy; the
+existing real pi05 smoke still follows it. Formal epoch/validation settings are
+cleared for the short model smoke, which keeps its independent schedule.
+
+The control-flow check can also run independently, without dataset stats:
+
+```bash
+"$BIYI_PYTHON" -m scripts.biyi.early_stopping_smoke --device cpu \
+  --report /path/to/early_stopping_smoke_cpu.json
+"$BIYI_PYTHON" -m scripts.biyi.early_stopping_smoke --device cuda:0 \
+  --report /path/to/early_stopping_smoke_cuda.json
+```
+
+CUDA is required for the CUDA check; it fails if the GPU is unavailable.
+`BIYI_EARLY_STOP_SMOKE_REPORT` chooses the report path for shell smoke profiles.
+
+The early-stop smoke reads `BIYI_EARLY_STOP_PATIENCE` (default 3). Its
+`--patience` option overrides that environment value for a specific test.

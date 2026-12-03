@@ -15,6 +15,7 @@ from openpi.policies.biyivla_policy import BiyiVLAOutputs
 from openpi.training import config as training_config
 from openpi.training.data_loader import create_torch_dataset
 from openpi.training.data_loader import transform_dataset
+from scripts.biyi import training_runtime
 from scripts.biyi.check_cloud_auth import WANDB_PROJECT
 from scripts.biyi.check_cloud_auth import check_cloud_auth
 
@@ -30,6 +31,21 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def validate_base_weights(base_weights: Path) -> str:
+    """Verify the declared new-experiment baseline, or the historical default."""
+    expected_sha256 = os.environ.get("BIYI_BASE_WEIGHTS_SHA256", BASE_WEIGHTS_SHA256).strip().lower()
+    if len(expected_sha256) != 64 or any(char not in "0123456789abcdef" for char in expected_sha256):
+        raise ValueError("BIYI_BASE_WEIGHTS_SHA256 must contain exactly 64 hexadecimal characters")
+    if not base_weights.is_file():
+        raise FileNotFoundError(base_weights)
+    if base_weights.stat().st_size != BASE_WEIGHTS_SIZE:
+        raise ValueError(f"Stage-1 base checkpoint size mismatch: {base_weights}")
+    actual_sha256 = _sha256(base_weights)
+    if actual_sha256 != expected_sha256:
+        raise ValueError(f"Stage-1 base checkpoint SHA256 mismatch: {base_weights}")
+    return actual_sha256
 
 
 def fingerprint(root: Path, repo_id: str, selected: tuple[int, ...] | None, episodes: list[dict]) -> dict:
@@ -60,10 +76,7 @@ def validate(
     if any("rtc" in field.name.lower() for field in dataclasses.fields(model)):
         raise ValueError("RTC must remain absent")
     base_weights = Path(config.pytorch_weight_path) / "model.safetensors"
-    if not base_weights.is_file():
-        raise FileNotFoundError(base_weights)
-    if base_weights.stat().st_size != BASE_WEIGHTS_SIZE or _sha256(base_weights) != BASE_WEIGHTS_SHA256:
-        raise ValueError(f"Stage-1 base checkpoint size or SHA256 mismatch: {base_weights}")
+    validate_base_weights(base_weights)
 
     if not config.data.repo_id or not config.data.base_config.local_root:
         raise ValueError("Set BIYI_DATASET_REPO_ID and BIYI_DATASET_LOCAL_ROOT to the frozen train dataset")
@@ -190,7 +203,11 @@ def check_formal_recipe(config: training_config.TrainConfig) -> bool:
     if type(schedule).__name__ != "CosineDecaySchedule" or type(optimizer).__name__ != "AdamW":
         print("TRAINING_RECIPE_GATE = FAIL (expected CosineDecaySchedule and AdamW)")
         return False
-    expected_warmup = (steps + 5) // 10 if steps >= 10 else -1
+    try:
+        expected_warmup = training_runtime.formal_warmup_steps(steps, os.environ.get("BIYI_WARMUP_STEPS") or None)
+    except ValueError as error:
+        print(f"TRAINING_RECIPE_GATE = FAIL ({error})")
+        return False
     checks = {
         "MODEL_PI05": (config.model.pi05, config.model.pi05 is True),
         "ACTION_DIM": (config.model.action_dim, config.model.action_dim == 32),
@@ -199,7 +216,7 @@ def check_formal_recipe(config: training_config.TrainConfig) -> bool:
         "WARMUP_STEPS": (schedule.warmup_steps, schedule.warmup_steps == expected_warmup),
         "WARMUP_RATIO": (
             schedule.warmup_steps / steps if steps > 0 else math.nan,
-            steps > 0 and abs(schedule.warmup_steps / steps - 0.10) <= 0.5 / steps + 1e-12,
+            steps > 0 and abs(schedule.warmup_steps / steps - expected_warmup / steps) <= 1e-12,
         ),
         "DECAY_STEPS": (schedule.decay_steps, schedule.decay_steps == steps),
         "PEAK_LR": (schedule.peak_lr, math.isclose(schedule.peak_lr, 2.5e-5, rel_tol=1e-9)),
