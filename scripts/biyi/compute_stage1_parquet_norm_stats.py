@@ -14,6 +14,8 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 
+from openpi.shared import norm_calibration
+from openpi.shared import normalization_assets
 from openpi.shared import normalize
 from scripts.biyi import checkpoint_store as store
 
@@ -42,7 +44,10 @@ def main(argv=None):
     parser.add_argument("--assets-base-dir", type=Path, required=True)
     parser.add_argument("--recipe", type=Path, default=store.RECIPE_117)
     parser.add_argument("--batch-size", type=int, help="Match the calling stats loader's batch boundaries")
+    parser.add_argument("--calibrate", action="store_true")
+    parser.add_argument("--calibration-config", type=Path)
     args = parser.parse_args(argv)
+    calibration = norm_calibration.requested(args.calibration_config, enabled=args.calibrate)
     settings = store.recipe(args.recipe)
     batch_size = settings["batch_size"] if args.batch_size is None else args.batch_size
     store.require(batch_size > 0, "Stats batch size must be positive")
@@ -50,13 +55,25 @@ def main(argv=None):
     root = args.dataset_root.resolve()
     store.require(source["repo_id"] == store.DATASET_REPO, "Wrong numeric source repo")
     store.require(source["revision"] == settings["dataset_revision"], "Wrong pinned numeric source revision")
+    derived = source.get("kind") == "frozen_local_derived"
+    if derived:
+        lock = store.read_json(root / "dataset_lock.json")
+        store.require(store.digest(root / "dataset_lock.json") == source["dataset_lock_sha256"], "Derived lock changed")
+        store.require(
+            lock["repo_id"] == source["repo_id"] and lock["revision"] == source["revision"], "Derived identity mismatch"
+        )
 
     def verified(name):
         path = store.file_at(root, name)
         data = path.read_bytes()
         entry = source["files"][name]
         store.require(len(data) == entry["size"], f"Input size mismatch: {name}")
-        if entry.get("lfs"):
+        if derived:
+            store.require(
+                lock["files"][name] == {"sha256": entry["sha256"], "bytes": entry["size"]}, "Derived inventory mismatch"
+            )
+            actual, expected = hashlib.sha256(data).hexdigest(), entry["sha256"]
+        elif entry.get("lfs"):
             actual = hashlib.sha256(data).hexdigest()
             expected = entry["lfs"]["sha256"]
         else:
@@ -109,10 +126,13 @@ def main(argv=None):
     output = args.assets_base_dir / "pi05_biyi_stage1/biyi_stage1"
     store.require(not output.exists(), "Stats destination already exists; never overwrite")
     stats = {key: normalize.RunningStats() for key in ("state", "actions")}
+    extrema = norm_calibration.Extrema()
     counts = dict.fromkeys(stats, 0)
     for index, batch in enumerate(numeric_batches(vectors(), batch_size)):
         for key, running in stats.items():
             running.update(batch[key])
+            if calibration is not None:
+                extrema.update(key, batch[key])
             counts[key] += batch[key].reshape(-1, 17).shape[0]
         if index % 1000 == 0:
             print(f"NUMERIC_STATS_BATCH {index}", flush=True)
@@ -129,7 +149,25 @@ def main(argv=None):
             ),
             "Invalid norm stats",
         )
-    normalize.save(output, result)
+    source_record = {
+        "repo_id": source["repo_id"],
+        "revision": source["revision"],
+        "source_kind": source.get("kind", "pinned_hf_inventory"),
+        "inventory_sha256": store.digest(args.source_inventory),
+        "source_commit": store.git("rev-parse", "HEAD"),
+        "method": "stock_RunningStats_episode_clamped_50_step_actions",
+        "batch_size": batch_size,
+        "action_horizon": 50,
+        "state_count": counts["state"],
+        "action_count": counts["actions"],
+        "train_root": str(root),
+        "metadata_sha256": {name: store.digest(root / "meta" / name) for name in META_FILES},
+    }
+    marker = None
+    if calibration is None:
+        normalize.save(output, result)
+    else:
+        marker = norm_calibration.write(output, result, extrema, calibration, source_record)
     manifest = {
         "repo_id": store.DATASET_REPO,
         "local_root": str(root),
@@ -138,20 +176,14 @@ def main(argv=None):
         "metadata_sha256": {name: store.digest(root / "meta" / name) for name in META_FILES},
         "norm_stats_sha256": store.digest(output / "norm_stats.json"),
     }
+    if marker:
+        manifest[normalization_assets.MARKER] = marker
     store.write_json(output / "stage1_train_stats_manifest.json", manifest)
-    store.write_json(
-        output / "numeric_stats_source.json",
-        {
-            "repo_id": source["repo_id"],
-            "revision": source["revision"],
-            "inventory_sha256": store.digest(args.source_inventory),
-            "source_commit": store.git("rev-parse", "HEAD"),
-            "method": "stock_RunningStats_episode_clamped_50_step_actions",
-            "batch_size": batch_size,
-            "state_count": counts["state"],
-            "action_count": counts["actions"],
-        },
-    )
+    if marker is None:
+        store.write_json(
+            output / "numeric_stats_source.json",
+            source_record,
+        )
     print(json.dumps(manifest), flush=True)
 
 

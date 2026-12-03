@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import pathlib
@@ -7,6 +8,8 @@ import jax.numpy as jnp
 
 import openpi.models.model as _model
 import openpi.policies.policy as _policy
+from openpi.shared import normalization_assets
+from openpi.shared import normalize as normalize_module
 import openpi.shared.download as download
 from openpi.training import checkpoints as _checkpoints
 from openpi.training import config as _config
@@ -44,6 +47,19 @@ def create_trained_policy(
     """
     repack_transforms = repack_transforms or transforms.Group()
     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
+    asset_id = train_config.data.assets.asset_id or train_config.data.repo_id
+    asset_dir = pathlib.Path(checkpoint_dir) / "assets" / asset_id if asset_id else None
+    expected_policy = getattr(train_config.data.base_config, "normalization_policy", None)
+    marker = None
+    if asset_dir and ((asset_dir / "norm_stats.json").exists() or expected_policy):
+        marker = normalization_assets.validate(asset_dir, expected_policy=expected_policy)
+    if marker and norm_stats is not None:
+        override = normalization_assets.payload_digest(
+            json.loads(normalize_module.serialize_json(norm_stats))["norm_stats"]
+        )
+        stored = normalization_assets.read(asset_dir / "norm_stats.json")["norm_stats"]
+        if override != normalization_assets.payload_digest(stored):
+            raise ValueError("Inference cannot override calibrated checkpoint normalization")
 
     # Check if this is a PyTorch model by looking for model.safetensors
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")

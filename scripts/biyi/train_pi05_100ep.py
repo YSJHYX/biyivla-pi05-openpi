@@ -66,7 +66,7 @@ def build_plan(root, revision, settings, *, resume=False, use_environment_paths=
         "--formal",
         "--wandb-enabled",
         "--project-name",
-        "BiyiVLA-Stage1",
+        os.environ.get("BIYI_WANDB_PROJECT", "BiyiVLA-Stage1"),
         "--exp-name",
         experiment,
         "--num-train-steps",
@@ -115,7 +115,7 @@ def build_plan(root, revision, settings, *, resume=False, use_environment_paths=
         environment["BIYI_CHECKPOINT_BASE_DIR"],
         "--wandb-enabled",
         "--project-name",
-        "BiyiVLA-Stage1",
+        os.environ.get("BIYI_WANDB_PROJECT", "BiyiVLA-Stage1"),
     ]
     if settings.get("checkpoint_steps") is not None:
         command.extend(["--checkpoint-steps", *map(str, settings["checkpoint_steps"])])
@@ -148,6 +148,9 @@ def validate_storage(plan, settings):
     stats_dir = Path(env["BIYI_ASSETS_BASE_DIR"]) / "pi05_biyi_stage1/biyi_stage1"
     stats_path = store.file_at(stats_dir, "norm_stats.json")
     stats_manifest = store.read_json(store.file_at(stats_dir, "stage1_train_stats_manifest.json"))
+    assets = store.calibration_assets()
+    marker = assets.validate(stats_dir, expected_policy=os.environ.get("BIYI_NORM_CALIBRATION"))
+    store.require(stats_manifest.get(assets.MARKER) == marker, "Stats calibration manifest mismatch")
     store.require(stats_manifest["norm_stats_sha256"] == store.digest(stats_path), "Stats checksum mismatch")
     store.require(
         stats_manifest["repo_id"] == store.DATASET_REPO
@@ -171,6 +174,8 @@ def validate_storage(plan, settings):
         "uv_lock_sha256": store.digest(store.REPO_ROOT / "uv.lock"),
     }
     run_dir = Path(plan["run_dir"])
+    if marker:
+        record[assets.MARKER] = marker
     if os.environ.get("BIYI_VAL_DATASET_LOCAL_ROOT"):
         from openpi.training.config import get_config
         from scripts.biyi.validation import validation_identity

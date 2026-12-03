@@ -120,8 +120,13 @@ def backup_checkpoint(run_dir, step, *, environment=None):
     # Deliberate allowlist: never copy credentials, logs, caches or temporary saves.
     names = ["run_manifest.json", "train_stats_manifest.json", "wandb_id.txt"]
     names += [f"{step}/{name}" for name in ("model.safetensors", "optimizer.pt", "metadata.pt", store.NORM)]
-    files = store.inventory(run_dir, names)
     record = store.read_json(run_dir / "run_manifest.json")
+    if record.get("normalization_calibration"):
+        names += [
+            f"{step}/{name}"
+            for name in store.calibration_files(run_dir / str(step), record["normalization_calibration"])
+        ]
+    files = store.inventory(run_dir, names)
     if store.is_formal_kind(record.get("kind")):
         store.seal_checkpoint(run_dir, step)
         names += [f"{step}/checkpoint_manifest.json"]
@@ -162,6 +167,12 @@ def restore_backup(backup, run_dir, *, assets_base=None, dataset_root=None):
     store.require(type(step) is int and step > 0, "Invalid backup step")
     required = {"run_manifest.json", "train_stats_manifest.json", "wandb_id.txt"}
     required.update(f"{step}/{name}" for name in ("model.safetensors", "optimizer.pt", "metadata.pt", store.NORM))
+    record = store.read_json(backup / "run_manifest.json")
+    if record.get("normalization_calibration"):
+        required.update(
+            f"{step}/{name}"
+            for name in store.calibration_files(backup / str(step), record["normalization_calibration"])
+        )
     allowed = required | {f"{step}/checkpoint_manifest.json"}
     store.require(required <= set(receipt["files"]) <= allowed, "Incomplete or unexpected backup files")
     store.require(run_dir.name == receipt["experiment"], "Restore experiment must match")
@@ -193,6 +204,8 @@ def restore_backup(backup, run_dir, *, assets_base=None, dataset_root=None):
         stats.mkdir(parents=True, exist_ok=True)
         if not stats_path.exists():
             shutil.copyfile(norm, stats_path)
+        if record.get("normalization_calibration"):
+            store.calibration_assets().copy(norm.parent, stats)
         if not manifest_path.exists():
             store.write_json(manifest_path, rebound)
     run_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -293,6 +306,10 @@ def generic_run_manifest(run_dir, command, *, resume=False):
         "uv_lock_sha256": store.digest(store.REPO_ROOT / "uv.lock"),
         "command": command,
     }
+    assets = store.calibration_assets()
+    marker = assets.validate(stats, expected_policy=os.environ.get("BIYI_NORM_CALIBRATION"))
+    if marker:
+        record[assets.MARKER] = marker
     if resume:
         store.require(
             store.read_json(store.file_at(run_dir, "run_manifest.json")) == record, "Resume provenance changed"

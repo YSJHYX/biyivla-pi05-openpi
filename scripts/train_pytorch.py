@@ -214,6 +214,16 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config,
         norm_stats = data_config.norm_stats
         if norm_stats is not None and data_config.asset_id is not None:
             _normalize.save(tmp_ckpt_dir / "assets" / data_config.asset_id, norm_stats)
+            from openpi.shared import normalization_assets
+
+            if hasattr(config, "assets_dirs"):
+                normalization_assets.copy(
+                    config.assets_dirs / data_config.asset_id,
+                    tmp_ckpt_dir / "assets" / data_config.asset_id,
+                    expected_policy=getattr(data_config, "normalization_policy", None),
+                )
+            elif getattr(data_config, "normalization_policy", None):
+                raise ValueError("Calibrated checkpoint save requires a verified source assets directory")
 
         # Atomically move temp directory to final location
         if final_ckpt_dir.exists():
@@ -386,6 +396,15 @@ def train_loop(config: _config.TrainConfig):
             # Use validation to find the latest working checkpoint
             latest_step = get_latest_checkpoint_step(exp_checkpoint_dir)
             if latest_step is not None:
+                if config.name == "pi05_biyi_stage1":
+                    from openpi.shared import normalization_assets
+
+                    asset_id = config.data.assets.asset_id or config.data.repo_id
+                    normalization_assets.check_resume(
+                        exp_checkpoint_dir / str(latest_step) / "assets" / asset_id,
+                        config.assets_dirs / asset_id,
+                        expected_policy=getattr(config.data.base_config, "normalization_policy", None),
+                    )
                 resuming = True
                 logging.info(
                     f"Resuming from experiment checkpoint directory: {exp_checkpoint_dir} at step {latest_step}"

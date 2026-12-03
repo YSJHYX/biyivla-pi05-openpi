@@ -165,7 +165,15 @@ def validate(
         if data.norm_stats is None or not stats_path.is_file() or not manifest_path.is_file():
             raise ValueError("Stage-1 train norm stats and manifest are required; recompute after dataset freeze")
         manifest = json.loads(manifest_path.read_text())
-        if manifest != {**identity, "norm_stats_sha256": _sha256(stats_path)}:
+        from openpi.shared import normalization_assets
+
+        marker = normalization_assets.validate(
+            stats_path.parent, expected_policy=getattr(data, "normalization_policy", None)
+        )
+        expected = {**identity, "norm_stats_sha256": _sha256(stats_path)}
+        if marker:
+            expected[normalization_assets.MARKER] = marker
+        if manifest != expected:
             raise ValueError("Norm stats do not match the frozen train split or metadata")
         for key in ("state", "actions"):
             stats = data.norm_stats[key]

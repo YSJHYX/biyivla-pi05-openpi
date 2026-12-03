@@ -1,0 +1,4 @@
+{
+  "min_span": {"state": 0.2, "actions": 0.2},
+  "max_raw_normalized_abs": 3.0
+}
