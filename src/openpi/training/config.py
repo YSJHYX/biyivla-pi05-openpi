@@ -75,6 +75,8 @@ class DataConfig:
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
     norm_stats: dict[str, _transforms.NormStats] | None = None
+    # Opt-in Biyi asset contract; old tasks/checkpoints keep legacy behavior.
+    normalization_policy: str | None = None
 
     # Used to adopt the inputs from a dataset specific format to a common format
     # which is expected by the data transforms.
@@ -907,7 +909,7 @@ _CONFIGS = [
         else None,
         early_stopping_patience=int(os.environ.get("BIYI_EARLY_STOP_PATIENCE", "3")),
         early_stopping_min_delta=float(os.environ.get("BIYI_EARLY_STOP_MIN_DELTA", "1e-4")),
-        project_name="BiyiVLA-Stage1",
+        project_name=os.environ.get("BIYI_WANDB_PROJECT", "BiyiVLA-Stage1"),
         model=pi0_config.Pi0Config(pi05=True, action_dim=32, action_horizon=50),
         # Set these at launch time. An empty repo ID is rejected by the Stage-1 preflight.
         data=LeRobotBiyiVLADataConfig(
@@ -917,6 +919,7 @@ _CONFIGS = [
                 local_root=os.environ.get("BIYI_DATASET_LOCAL_ROOT") or None,
                 episode_indices=_biyi_stage1_episode_indices(),
                 prompt_from_task=True,
+                normalization_policy=os.environ.get("BIYI_NORM_CALIBRATION") or None,
             ),
         ),
         pytorch_weight_path=os.environ.get("BIYI_BASE_CHECKPOINT_DIR", "./checkpoints/pi05_base_pytorch"),

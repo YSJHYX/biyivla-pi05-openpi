@@ -7,7 +7,7 @@ from huggingface_hub import HfApi
 from huggingface_hub import get_token
 import wandb
 
-WANDB_PROJECT = "BiyiVLA-Stage1"
+WANDB_PROJECT = os.environ.get("BIYI_WANDB_PROJECT", "BiyiVLA-Stage1")
 
 
 def check_cloud_auth(dataset_repo_id: str | None = None, checkpoint_repo_id: str | None = None) -> bool:

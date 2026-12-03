@@ -143,4 +143,7 @@ def load(directory: pathlib.Path | str) -> dict[str, NormStats]:
     path = pathlib.Path(directory) / "norm_stats.json"
     if not path.exists():
         raise FileNotFoundError(f"Norm stats file not found at: {path}")
+    from openpi.shared import normalization_assets
+
+    normalization_assets.validate(path.parent)
     return deserialize_json(path.read_text())

@@ -95,7 +95,7 @@ set_formal_schedule() {
 
 run_formal_preflight() {
   "$python_bin" -m scripts.biyi.preflight_pi05_stage1 \
-    --formal --wandb-enabled --project-name BiyiVLA-Stage1 --exp-name "$BIYI_EXP_NAME" \
+    --formal --wandb-enabled --project-name "${BIYI_WANDB_PROJECT:-BiyiVLA-Stage1}" --exp-name "$BIYI_EXP_NAME" \
     --num-train-steps "$num_steps" --warmup-steps "$warmup_steps" --decay-steps "$decay_steps" \
     --peak-lr "$peak_lr" --end-lr "$end_lr"
 }
@@ -227,7 +227,7 @@ args=(
 )
 
 if [[ "$profile" == "train" ]]; then
-  args+=(--wandb-enabled --project-name BiyiVLA-Stage1)
+  args+=(--wandb-enabled --project-name "${BIYI_WANDB_PROJECT:-BiyiVLA-Stage1}")
 else
   args+=(--no-wandb-enabled)
 fi

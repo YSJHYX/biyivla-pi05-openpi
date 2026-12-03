@@ -8,6 +8,7 @@ import argparse
 from datetime import UTC
 from datetime import datetime
 import hashlib
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -28,6 +29,23 @@ FORMAL_KINDS = {"formal_100ep_fft", "formal_117ep_fft"}
 NORM = "assets/biyi_stage1/norm_stats.json"
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def calibration_assets():
+    # Keep offline lifecycle commands usable without numpy/torch or an installed openpi package.
+    path = Path(__file__).resolve().parents[2] / "src/openpi/shared/normalization_assets.py"
+    spec = importlib.util.spec_from_file_location("biyi_normalization_assets", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def calibration_files(checkpoint, expected):
+    assets = calibration_assets()
+    directory = Path(checkpoint) / Path(NORM).parent
+    marker = assets.validate(directory)
+    require(marker == expected, "Checkpoint/run calibration identity mismatch")
+    return [str(Path(NORM).parent / name) for name in assets.SIDECARS] if marker else []
 
 
 def require(condition, message):
@@ -309,6 +327,7 @@ def inspect_checkpoint(run_dir, step):
     require(step <= settings["num_train_steps"], "Step exceeds frozen training horizon")
     ckpt = Path(run_dir) / str(step)
     names = ["model.safetensors", "optimizer.pt", "metadata.pt", NORM]
+    names += calibration_files(ckpt, run.get("normalization_calibration"))
     files = inventory(ckpt, names)
     provenance = read_json(file_at(run_dir, "train_stats_manifest.json"))
     require(
@@ -377,6 +396,7 @@ def pack(run_dir, step, report_path, output, *, include_optimizer=False):
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".bundle-") as temporary_name:
         temp = Path(temporary_name)
         names = ["model.safetensors", NORM, "checkpoint_manifest.json"]
+        names += calibration_files(ckpt, run.get("normalization_calibration"))
         if include_optimizer:
             names += ["optimizer.pt", "metadata.pt"]
         for name in names:
@@ -433,6 +453,8 @@ def verify_bundle(path):
     }
     if manifest["kind"] == "resume":
         required |= {"optimizer.pt", "metadata.pt", "wandb_id.txt"}
+    run = read_json(path / "run_manifest.json")
+    required.update(calibration_files(path, run.get("normalization_calibration")))
     require(required <= set(manifest["files"]), "Incomplete bundle")
     require(
         all(name in required or re.fullmatch(r"evidence/[0-9]{3}\.(json|txt|md)", name) for name in manifest["files"]),
@@ -443,12 +465,17 @@ def verify_bundle(path):
         sealed["step"] == manifest["step"] and sealed["run_manifest_sha256"] == digest(path / "run_manifest.json"),
         "Checkpoint provenance mismatch",
     )
-    for name in ("model.safetensors", NORM, *(["optimizer.pt", "metadata.pt"] if manifest["kind"] == "resume" else [])):
+    for name in (
+        "model.safetensors",
+        NORM,
+        *calibration_files(path, run.get("normalization_calibration")),
+        *(["optimizer.pt", "metadata.pt"] if manifest["kind"] == "resume" else []),
+    ):
         require(manifest["files"][name] == sealed["files"][name], "Bundle differs from sealed checkpoint")
     run = read_json(path / "run_manifest.json")
     validate_run(run)
     require(
-        run["recipe"]["experiment"] == manifest["experiment"] and run["kind"] in FORMAL_KINDS,
+        run["recipe"]["experiment"] == manifest["experiment"] and is_formal_kind(run["kind"]),
         "Wrong formal experiment",
     )
     require(
@@ -543,7 +570,14 @@ def restore(bundle, root):
         for name in ("run_manifest.json", "train_stats_manifest.json", "wandb_id.txt"):
             shutil.copyfile(file_at(bundle, name), temp / name)
         ckpt = temp / str(manifest["step"])
-        for name in ("model.safetensors", "optimizer.pt", "metadata.pt", NORM, "checkpoint_manifest.json"):
+        for name in (
+            "model.safetensors",
+            "optimizer.pt",
+            "metadata.pt",
+            NORM,
+            "checkpoint_manifest.json",
+            *calibration_files(bundle, run.get("normalization_calibration")),
+        ):
             output = ckpt / name
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(file_at(bundle, name), output)
@@ -556,6 +590,8 @@ def restore(bundle, root):
                 require(digest(target) == digest(source), "Existing norm stats conflict")
             else:
                 shutil.copyfile(source, target)
+        if run.get("normalization_calibration"):
+            calibration_assets().copy(Path(bundle) / Path(NORM).parent, stats)
         # Stage-1's stats fingerprint includes the machine-local dataset path.
         # Rebind only that path after the complete revision/file lock has passed;
         # keep the original archived manifest in the run directory unchanged.
