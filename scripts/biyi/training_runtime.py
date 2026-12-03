@@ -43,6 +43,18 @@ def launch_prefix(count, *, python=None, torchrun=None):
     return [*runner, "--standalone", "--nnodes=1", f"--nproc_per_node={count}"]
 
 
+def formal_warmup_steps(total_steps, override=None):
+    """Resolve explicit warmup steps while retaining the historical 10% default."""
+    store.require(type(total_steps) is int and total_steps >= 10, "Formal training requires at least 10 steps")
+    if override is None:
+        return (total_steps + 5) // 10
+    store.require(
+        str(override).isdigit() and 0 < int(override) < total_steps,
+        "Warmup steps must be a positive integer smaller than num_train_steps",
+    )
+    return int(override)
+
+
 def validate_batch(batch, count):
     store.require(
         type(batch) is int and batch > 0 and batch % count == 0,

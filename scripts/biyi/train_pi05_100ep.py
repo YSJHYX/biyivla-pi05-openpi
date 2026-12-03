@@ -57,7 +57,8 @@ def build_plan(root, revision, settings, *, resume=False, use_environment_paths=
     environment["PYTHONPATH"] = str(store.REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")
     environment["BIYI_DDP_TIMEOUT_SECONDS"] = os.environ.get("BIYI_DDP_TIMEOUT_SECONDS", "3600")
     steps = settings["num_train_steps"]
-    warmup = (steps + 5) // 10
+    warmup = runtime.formal_warmup_steps(steps, settings.get("warmup_steps"))
+    environment["BIYI_WARMUP_STEPS"] = str(warmup)
     preflight = [
         sys.executable,
         "-m",
@@ -170,6 +171,11 @@ def validate_storage(plan, settings):
         "uv_lock_sha256": store.digest(store.REPO_ROOT / "uv.lock"),
     }
     run_dir = Path(plan["run_dir"])
+    if os.environ.get("BIYI_VAL_DATASET_LOCAL_ROOT"):
+        from openpi.training.config import get_config
+        from scripts.biyi.validation import validation_identity
+
+        record["validation"] = validation_identity(get_config("pi05_biyi_stage1"), env["BIYI_DATASET_LOCAL_ROOT"])
     if plan["resume"]:
         old = store.read_json(store.file_at(run_dir, "run_manifest.json"))
         store.require(old == record, "Resume source/recipe/data/base/stats differ from the frozen run")
@@ -235,6 +241,7 @@ def main(default_recipe=store.RECIPE):
         for key, variable in {
             "experiment": "BIYI_EXP_NAME",
             "num_train_steps": "BIYI_NUM_TRAIN_STEPS",
+            "warmup_steps": "BIYI_WARMUP_STEPS",
             "batch_size": "BIYI_BATCH_SIZE",
             "num_workers": "BIYI_NUM_WORKERS",
             "save_interval": "BIYI_SAVE_INTERVAL",

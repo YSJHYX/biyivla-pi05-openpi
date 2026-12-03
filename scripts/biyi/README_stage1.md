@@ -29,6 +29,14 @@ PyTorch base checkpoint, not a trainer resume checkpoint. Set
 `BIYI_BASE_CHECKPOINT_DIR` to the directory containing the same verified file
 on a cloud host. Preflight checks its size and SHA256 before training.
 
+For a new experiment using a separately verified conversion of the official
+base, set `BIYI_BASE_WEIGHTS_SHA256` to that file's exact SHA256. Record the
+official source, conversion commit, runtime and resulting hash with the run.
+This selects the new experiment's baseline; it does not establish byte-for-byte
+equivalence to the historical file. The fixed stock BF16 size and SHA256 checks
+remain enforced. Leave the variable unset to reproduce the historical baseline.
+Do not change the declared hash merely to accept a damaged or unexplained file.
+
 ## Frozen physical data contract
 
 This uses the stock π0.5 model and existing Biyi 17D adapter. The raw LeRobot

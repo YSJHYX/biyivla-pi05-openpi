@@ -61,6 +61,17 @@ if [[ "$profile" =~ ^(train|preflight)$ ]] && { (( ${#extra_args[@]} )) || [[ -n
   exec "$python_bin" -m scripts.biyi.train_pi05_fft "${formal_args[@]}"
 fi
 
+# Smoke control-flow checks run separately from the long formal validation grid.
+if [[ "$profile" =~ ^(local-smoke|h20-smoke|gpu-smoke)$ ]]; then
+  unset BIYI_MAX_EPOCHS BIYI_VAL_DATASET_LOCAL_ROOT BIYI_VALIDATION_STEPS BIYI_VAL_KEEP_CHECKPOINTS
+  if [[ "$dry_run" != "1" ]]; then
+    earlystop_device=cuda:0
+    if [[ "$profile" == "local-smoke" ]]; then earlystop_device=cpu; fi
+    "$python_bin" -m scripts.biyi.early_stopping_smoke --device "$earlystop_device" \
+      --report "${BIYI_EARLY_STOP_SMOKE_REPORT:-$BIYI_CHECKPOINT_BASE_DIR/early_stopping_smoke.json}"
+  fi
+fi
+
 if [[ "$profile" == "compute-stats" ]]; then
   "$python_bin" -m scripts.biyi.compute_stage1_norm_stats
   exit
@@ -74,8 +85,11 @@ set_formal_schedule() {
     echo "Formal training requires an integer BIYI_NUM_TRAIN_STEPS >= 10" >&2
     exit 2
   fi
-  # Nearest integer for positive steps, with half steps rounded upward.
-  warmup_steps=$(( (num_steps + 5) / 10 ))
+  # Explicit steps override the historical 10% schedule.
+  warmup_steps="${BIYI_WARMUP_STEPS:-$(( (num_steps + 5) / 10 ))}"
+  if [[ ! "$warmup_steps" =~ ^[1-9][0-9]*$ ]] || (( warmup_steps >= num_steps )); then
+    echo "Warmup steps must be a positive integer smaller than num_train_steps" >&2; exit 2
+  fi
   decay_steps="$num_steps"
 }
 

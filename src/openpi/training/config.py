@@ -563,6 +563,18 @@ class TrainConfig:
     # Number of train steps (batches) to run.
     num_train_steps: int = 30_000
 
+    # Optional epoch budget assertion for the PyTorch loader.
+    max_epochs: int | None = None
+    validation_data_root: str | None = None
+    validation_batch_size: int = 16
+    validation_frame_stride: int = 1
+    validation_checkpoint_keep: int | None = None
+    validation_steps: tuple[int, ...] | None = None
+    validation_seed: int = 42
+    validation_expected_episodes: int | None = None
+    early_stopping_patience: int = 3
+    early_stopping_min_delta: float = 1e-4
+
     # How often (in steps) to log training metrics.
     log_interval: int = 100
     # How often (in steps) to save checkpoints.
@@ -882,6 +894,19 @@ _CONFIGS = [
     ),
     TrainConfig(
         name="pi05_biyi_stage1",
+        max_epochs=int(os.environ["BIYI_MAX_EPOCHS"]) if os.environ.get("BIYI_MAX_EPOCHS") else None,
+        validation_data_root=os.environ.get("BIYI_VAL_DATASET_LOCAL_ROOT") or None,
+        validation_batch_size=int(os.environ.get("BIYI_VAL_BATCH_SIZE", "16")),
+        validation_frame_stride=int(os.environ.get("BIYI_VAL_FRAME_STRIDE", "1")),
+        validation_checkpoint_keep=int(os.environ["BIYI_VAL_KEEP_CHECKPOINTS"])
+        if os.environ.get("BIYI_VAL_KEEP_CHECKPOINTS")
+        else None,
+        validation_steps=tuple(map(int, os.environ.get("BIYI_VALIDATION_STEPS", "").replace(",", " ").split())) or None,
+        validation_expected_episodes=int(os.environ["BIYI_VAL_EPISODES"])
+        if os.environ.get("BIYI_VAL_EPISODES")
+        else None,
+        early_stopping_patience=int(os.environ.get("BIYI_EARLY_STOP_PATIENCE", "3")),
+        early_stopping_min_delta=float(os.environ.get("BIYI_EARLY_STOP_MIN_DELTA", "1e-4")),
         project_name="BiyiVLA-Stage1",
         model=pi0_config.Pi0Config(pi05=True, action_dim=32, action_horizon=50),
         # Set these at launch time. An empty repo ID is rejected by the Stage-1 preflight.
@@ -900,7 +925,7 @@ _CONFIGS = [
         batch_size=32,  # Provisional global batch; size on the actual GPUs before formal training.
         num_train_steps=10000,  # Provisional endpoint; freeze after dataset and memory sizing.
         lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=1000,
+            warmup_steps=int(os.environ.get("BIYI_WARMUP_STEPS", "1000")),
             peak_lr=2.5e-5,
             decay_steps=10000,
             decay_lr=2.5e-6,
