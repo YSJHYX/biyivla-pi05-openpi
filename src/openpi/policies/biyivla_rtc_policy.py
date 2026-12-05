@@ -76,7 +76,7 @@ class BiyiVLARTCPolicy(_base_policy.BasePolicy):
         rtc_request = request.pop(RTC_REQUEST_KEY, None)
         inputs = jax.tree.map(lambda value: value, request)
         inputs = self._input_transform(inputs)
-        inputs = jax.tree.map(lambda value: torch.from_numpy(np.asarray(value)).to(self._device)[None, ...], inputs)
+        inputs = jax.tree.map(lambda value: torch.from_numpy(np.array(value)).to(self._device)[None, ...], inputs)
         observation = _model.Observation.from_dict(inputs)
 
         start_time = time.monotonic()

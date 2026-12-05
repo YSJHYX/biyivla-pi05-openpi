@@ -23,11 +23,11 @@ HAND_DIM = 11
 ACTION_HORIZON = 50
 
 
-def validate_action_chunk(actions: Any) -> np.ndarray:
-    """Return a copied float64 ``[50,17]`` action chunk."""
+def validate_action_chunk(actions: Any, action_horizon: int = ACTION_HORIZON) -> np.ndarray:
+    """Return a copied finite ``[action_horizon,17]`` absolute action chunk."""
 
     chunk = np.asarray(actions, dtype=np.float64)
-    expected = (ACTION_HORIZON, ACTION_DIM)
+    expected = (action_horizon, ACTION_DIM)
     if chunk.shape != expected:
         raise ValueError(f"Expected policy action shape {expected}, got {chunk.shape}")
     if not np.all(np.isfinite(chunk)):
@@ -60,7 +60,10 @@ class ActionChunkBuffer:
     RTC servers; RTC additionally uses :meth:`remaining` as its prefix.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, action_horizon: int = ACTION_HORIZON) -> None:
+        if not 2 <= action_horizon <= 512:
+            raise ValueError("action_horizon must be in [2,512]")
+        self.action_horizon = action_horizon
         self._chunk: np.ndarray | None = None
         self._cursor = 0
         self._executed_total = 0
@@ -98,20 +101,20 @@ class ActionChunkBuffer:
         return self._steps_since_install >= open_loop_horizon or remaining <= open_loop_horizon
 
     def install_initial(self, actions: Any) -> None:
-        self._chunk = validate_action_chunk(actions)
+        self._chunk = validate_action_chunk(actions, self.action_horizon)
         self._cursor = 0
         self._steps_since_install = 0
 
     def install_response(self, actions: Any, *, request_tick: int) -> int:
         """Install a response and return its actual delay in control ticks."""
 
-        response = validate_action_chunk(actions)
+        response = validate_action_chunk(actions, self.action_horizon)
         actual_delay = self._executed_total - int(request_tick)
         if actual_delay < 0:
             raise ValueError(f"request_tick {request_tick} is ahead of executed tick {self._executed_total}")
-        if actual_delay >= ACTION_HORIZON:
+        if actual_delay >= self.action_horizon:
             raise RuntimeError(
-                f"Inference response arrived after its entire 50-step horizon ({actual_delay} control ticks)"
+                f"Inference response arrived after its entire {self.action_horizon}-step horizon ({actual_delay} control ticks)"
             )
         self._chunk = response[actual_delay:].copy()
         self._cursor = 0
@@ -322,11 +325,11 @@ class AsyncPolicyWorker:
             self._results.put(result)
 
 
-def result_actions(result: InferenceResult) -> np.ndarray:
+def result_actions(result: InferenceResult, action_horizon: int = ACTION_HORIZON) -> np.ndarray:
     """Raise a worker error or extract the validated action chunk."""
 
     if result.error is not None:
         raise RuntimeError(f"Policy request {result.request.request_id} failed") from result.error
     if not isinstance(result.response, dict) or "actions" not in result.response:
         raise ValueError("Policy response is missing actions")
-    return validate_action_chunk(result.response["actions"])
+    return validate_action_chunk(result.response["actions"], action_horizon)

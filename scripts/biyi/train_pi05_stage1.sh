@@ -37,6 +37,8 @@ set_formal_schedule() {
   fi
   # Nearest integer for positive steps, with half steps rounded upward.
   warmup_steps=$(( (num_steps + 5) / 10 ))
+  # The 1031 recipe explicitly specifies 1525 warmup steps, not rounded 1526.
+  if (( num_steps == 15256 )); then warmup_steps=1525; fi
   decay_steps="$num_steps"
 }
 
@@ -87,7 +89,11 @@ case "$profile" in
     batch_size="${BIYI_BATCH_SIZE:-32}"
     num_workers="${BIYI_NUM_WORKERS:-2}"
     num_steps="$BIYI_NUM_TRAIN_STEPS"
-    save_interval="${BIYI_SAVE_INTERVAL:-1000}"
+    save_interval="${BIYI_SAVE_INTERVAL:-4000}"
+    if [[ "$num_steps" == "15256" && "$save_interval" != "4000" ]]; then
+      echo "The 15256-step recipe requires BIYI_SAVE_INTERVAL=4000 (checkpoints: 4000, 8000, 12000, 15256)" >&2
+      exit 2
+    fi
     if [[ "$exp_name" == local_smoke* || "$exp_name" == h20_memory_smoke* ]]; then
       echo "Formal experiment name must differ from smoke experiment names" >&2
       exit 2

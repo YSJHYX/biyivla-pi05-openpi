@@ -100,3 +100,37 @@ The standard and RTC 17D outputs can be executed through AVP-SG100's existing
 real-hardware backends with `scripts.biyi_real.run_pi05_real`. Setup, launch
 commands, action alignment, and the current SG100 state-source limitation are
 documented in [`scripts/biyi_real/README.md`](../biyi_real/README.md).
+
+可用命令：
+终端 1：启动 RTC 推理服务
+```bash
+cd /home/khan/biyivla-pi05-openpi
+conda activate pi05
+PYTHONPATH=/home/khan/biyivla-pi05-openpi/src:/home/khan/biyivla-pi05-openpi/packages/openpi-client/src \
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+/home/khan/openpi/.venv/bin/python -m scripts.biyi.infer_pi05_rtc \
+  --checkpoint-dir /home/khan/biyivla-pi05-openpi/checkpoints/BiyiVLA-pi05-checkpoints/resume/pi05_biyi_117ep_fft_v2/step-9747 \
+  --device cuda:0 \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --num-steps 10 \
+  --prefix-attention-schedule exp \
+  --max-guidance-weight 5.0 \
+  --seed 0
+```
+
+终端 2：启动真机客户端
+```
+cd /home/khan/biyivla-pi05-openpi
+conda activate avp_sg100
+PYTHONPATH=/home/khan/biyivla-pi05-openpi:/home/khan/biyivla-pi05-openpi/packages/openpi-client/src \
+/home/khan/miniconda3/envs/avp_sg100/bin/python -m scripts.biyi_real.run_pi05_real \
+  --server-host 127.0.0.1 \
+  --server-port 8000 \
+  --arm-ip 192.168.1.18 \
+  --arm-port 8080 \
+  --hand-port /dev/ttyUSB0 \
+  --head-serial 260922300668 \
+  --wrist-serial 262622270167 \
+  --prompt "Pull the inner basket out of the air fryer and place it on the table."
+```
