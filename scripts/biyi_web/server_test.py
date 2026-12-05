@@ -237,6 +237,65 @@ def test_process_waits_for_enable_and_stops_through_sigint():
         process.stop(wait=True)
 
 
+@pytest.mark.parametrize("phase", ["starting", "awaiting_enable", "running"])
+def test_http_normal_stop_sends_ctrl_c_without_emergency_snapshot(http_app, phase):
+    app, base = http_app
+    code = '''
+import signal, sys, time
+from pathlib import Path
+
+def emergency(signum, frame):
+    Path(sys.argv[2]).mkdir(parents=True, exist_ok=True)
+    (Path(sys.argv[2]) / 'unexpected_emergency.json').write_text('{}')
+signal.signal(signal.SIGUSR1, emergency)
+try:
+    print('TEST_STOP_READY', flush=True)
+    if sys.argv[1] == 'awaiting_enable':
+        print('[WEB-CONTROL] ready_to_enable', flush=True)
+        input()
+    else:
+        if sys.argv[1] == 'running':
+            print('[REAL] ARMED;', flush=True)
+        time.sleep(60)
+except KeyboardInterrupt:
+    print('TEST_CTRL_C_CAUGHT', flush=True)
+    time.sleep(.05)
+finally:
+    print('TEST_TEARDOWN_COMPLETE', flush=True)
+'''
+    app.robot.start([
+        sys.executable, "-u", "-c", code, phase, str(app.settings.emergency_snapshot_dir),
+    ], {}, {})
+    eventually(lambda: app.robot.state == phase and any(
+        "TEST_STOP_READY" in item["message"] for item in app.log.after(0)
+    ))
+    # Stop the current robot even if the model/cameras aren't running and the
+    # browser's model selection is stale. No prompt or state17 is required.
+    app.model.config = {"model_family": "g05"}
+    body = json.dumps({"model_family": "pi05"}).encode()
+    rejected = Request(f"{base}/api/robot/stop", data=body, headers={"Content-Type": "application/json"})
+    with pytest.raises(HTTPError) as error:
+        urlopen(rejected)
+    assert error.value.code == 403
+    assert app.robot.active
+    for _ in range(2):
+        request = Request(f"{base}/api/robot/stop", data=body, headers={
+            "Content-Type": "application/json", "X-Control-Token": app.token, "Origin": base,
+        })
+        with urlopen(request) as response:
+            assert response.status == 202
+            assert json.load(response) == {"ok": True}
+    eventually(lambda: app.robot.state == "stopped" and not app.robot.active)
+    messages = [item["message"] for item in app.log.after(0)]
+    assert messages.count("TEST_CTRL_C_CAUGHT") == 1
+    assert "TEST_TEARDOWN_COMPLETE" in messages
+    assert not app.robot.emergency["requested"]
+    assert app.robot.emergency["snapshot"] is None
+    assert not app.settings.emergency_snapshot_dir.exists()
+    assert app.model.state == "stopped"
+    assert app.cameras.snapshot()["state"] == "stopped"
+
+
 @pytest.mark.parametrize("route", ["/api/model/stop", "/api/cameras/stop", "/api/inference"])
 def test_robot_blocks_model_camera_stop_and_extra_inference(app, monkeypatch, route):
     monkeypatch.setattr(ManagedProcess, "active", property(lambda self: True))
@@ -386,6 +445,7 @@ finally:
         eventually(lambda: process.state in ("running", "awaiting_enable"))
         process.emergency_stop()
         process.emergency_stop()  # A double-click must not signal during JSON writing.
+        process.stop()  # A concurrent normal stop must not interrupt the emergency protocol.
         with pytest.raises(ValueError):
             process.enable()
         eventually(lambda: process.emergency["phase"] in ("complete", "failed") and not process.active)
@@ -426,10 +486,12 @@ def test_http_emergency_snapshot_download_and_reject_outside_directory(http_app,
     assert error.value.code == 400
 
 
-def test_emergency_route_replaces_old_stop_route(app, monkeypatch):
+def test_normal_and_emergency_stop_routes_are_separate(app, monkeypatch):
     observed = []
+    monkeypatch.setattr(app.robot, "stop", lambda: observed.append("ctrl_c"))
     monkeypatch.setattr(app.robot, "emergency_stop", lambda: observed.append("emergency"))
+    assert app.mutate("/api/robot/stop", {}) == {"ok": True}
+    assert observed == ["ctrl_c"]
     assert app.mutate("/api/robot/emergency-stop", {}) == {"ok": True}
-    assert observed == ["emergency"]
-    with pytest.raises(ValueError, match="未知操作"):
-        app.mutate("/api/robot/stop", {})
+    assert observed == ["ctrl_c", "emergency"]
+    monkeypatch.undo()

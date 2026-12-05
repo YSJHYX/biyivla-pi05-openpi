@@ -101,6 +101,7 @@ for (const [family, mode] of [["pi05", "standard"], ["pi05", "rtc"], ["g05", "st
     const ui = page(readyState(family, mode), "pick basket");
     assert.equal(ui.get("robot-prepare").disabled, false);
     assert.equal(ui.get("robot-enable").disabled, true);
+    assert.equal(ui.get("robot-stop").disabled, true);
     assert.equal(ui.get("robot-emergency-stop").disabled, true);
   });
 }
@@ -134,5 +135,44 @@ test("emergency stop remains available with missing prompt or stale cameras", ()
   const ui = page(snapshot);
   assert.equal(ui.get("robot-prepare").disabled, true);
   assert.equal(ui.get("robot-prepare-message").hidden, true);
+  assert.equal(ui.get("robot-stop").disabled, false);
   assert.equal(ui.get("robot-emergency-stop").disabled, false);
+});
+
+for (const phase of ["starting", "awaiting_enable", "enabling", "running"]) {
+  test(`normal stop is available during ${phase}, regardless of model, cameras, or prompt`, () => {
+    const snapshot = readyState();
+    snapshot.robot = { state: phase, pid: 1234, config: {}, emergency: {} };
+    snapshot.model.state = "error";
+    snapshot.model.pid = null;
+    snapshot.cameras.state = "stopped";
+    snapshot.cameras.streams = {};
+    const ui = page(snapshot);
+    assert.equal(ui.get("robot-stop").disabled, false);
+    assert.equal(ui.get("robot-emergency-stop").disabled, false);
+    ui.run("online = false");
+    assert.equal(ui.get("robot-stop").disabled, true);
+  });
+}
+
+test("stop requests disable duplicate clicks and enable; both exit paths stay separate", () => {
+  const snapshot = readyState();
+  snapshot.robot = { state: "awaiting_enable", pid: 1234, config: {}, emergency: {} };
+  const ui = page(snapshot, "pick basket");
+  assert.equal(ui.get("robot-enable").disabled, false);
+  for (const button of ["robot-stop", "robot-emergency-stop"]) {
+    ui.run(`pending.clear(); pending.add("${button}")`);
+    assert.equal(ui.get("robot-enable").disabled, true);
+    assert.equal(ui.get("robot-stop").disabled, true);
+    assert.equal(ui.get("robot-emergency-stop").disabled, true);
+  }
+  ui.run('pending.clear(); state.robot.state = "stopping"');
+  assert.equal(ui.get("robot-stop").disabled, true);
+  assert.match(ui.get("robot-stop").lastChild.textContent, /正在停止/);
+  assert.match(ui.get("robot-progress-title").textContent, /Ctrl-C/);
+  ui.run('state.robot.state = "emergency_stopping"');
+  assert.equal(ui.get("robot-stop").disabled, true);
+  assert.match(ui.get("robot-progress-title").textContent, /紧急停止/);
+  ui.run('state.robot.state = "stopped"; state.robot.pid = null');
+  assert.equal(ui.get("robot-stop").disabled, true);
 });

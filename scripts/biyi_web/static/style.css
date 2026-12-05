@@ -1073,7 +1073,7 @@ details[open]>summary:after {
 
 .robot-actions {
   display:grid;
-  grid-template-columns:1.5fr 1fr 1fr;
+  grid-template-columns:1.5fr 1fr 1fr 1fr;
   gap:9px;
   margin-top:16px;
 }
@@ -1676,7 +1676,7 @@ pre {
     grid-template-columns:1fr 1fr;
   }
   .robot-actions .danger {
-    grid-column:1/-1;
+    grid-column:auto;
   }
   .model-content {
     padding:17px;
@@ -1921,7 +1921,7 @@ pre {
     font-size:11px;
   }
   .robot-actions {
-    grid-template-columns:1.5fr 1fr 1fr;
+    grid-template-columns:1fr 1fr;
     gap:6px;
   }
   .robot-actions .danger {
@@ -1979,7 +1979,7 @@ pre {
     grid-template-columns:1fr 1fr;
   }
   .robot-actions .danger {
-    grid-column:1/-1;
+    grid-column:auto;
   }
   .field-row.three {
     grid-template-columns:1fr 1fr;

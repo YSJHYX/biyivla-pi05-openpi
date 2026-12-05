@@ -610,6 +610,8 @@ class ControlApp:
                 for key in ("head", "wrist"):
                     self.cameras.frame(key)
                 self.robot.enable()
+            elif route == "/api/robot/stop":
+                self.robot.stop()
             elif route == "/api/robot/emergency-stop":
                 self.robot.emergency_stop()
             elif route == "/api/inference":

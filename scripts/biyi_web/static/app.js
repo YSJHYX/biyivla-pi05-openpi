@@ -342,8 +342,12 @@ function render() {
   $("robot-prepare-message").hidden = robotActive;
   $("robot-prepare").title = robotActive ? "真机客户端已启动" : prepareMessage;
   disable("robot-prepare", robotActive || prepareReasons.length > 0);
-  disable("robot-enable", robot.state !== "awaiting_enable" || !modelReady || !fresh);
-  disable("robot-emergency-stop", !robotActive || ["stopping", "emergency_stopping"].includes(robot.state));
+  const robotStopping = ["stopping", "emergency_stopping"].includes(robot.state);
+  const stopPending = pending.has("robot-stop") || pending.has("robot-emergency-stop");
+  disable("robot-enable", robot.state !== "awaiting_enable" || !modelReady || !fresh || stopPending);
+  disable("robot-stop", !robotActive || robotStopping || stopPending);
+  disable("robot-emergency-stop", !robotActive || robotStopping || stopPending);
+  $("robot-stop").lastChild.textContent = robot.state === "stopping" || pending.has("robot-stop") ? " 正在停止…" : " 停止执行";
   disable("infer-once", !modelReady || !fresh || robotActive || inferenceBusy || !hasPrompt);
   disable("state17", robotActive || inferenceBusy);
 
@@ -355,7 +359,7 @@ function render() {
     running: ["真机正在执行任务", selectedFamily === "g05"
       ? `g05 动作块 ${horizon} × 17，${mode === "rtc" ? "逐次重算、执行窗口为 1" : "在后台异步推理"}。预览持续更新。`
       : "预览持续更新。动作块在后台异步请求，RTC 模式自动传递前缀并对齐延迟。"],
-    stopping: ["正在停止真机并释放设备", "等待原客户端完成退出流程。退出完成前，相机和模型会继续保留。"],
+    stopping: ["正在通过 Ctrl-C 停止真机", "已请求客户端按原有流程退出并释放设备。相机预览和模型服务继续保留。"],
     emergency_stopping: ["正在执行紧急停止", ({
       requested: "请求已发送，正在撤销手部和机械臂控制权限。",
       disarmed: "D 禁用操作已完成，正在保存停止时刻的关节角 JSON。",
@@ -515,6 +519,7 @@ $("robot-prepare").addEventListener("click", () => mutate("robot-prepare", "/api
   hand_port: $("hand-port").value.trim(), open_loop_horizon: Number($("horizon").value), max_control_steps: Number($("max-steps").value),
 }, "客户端已启动，将连接设备并进入初始位姿"));
 $("robot-enable").addEventListener("click", () => mutate("robot-enable", "/api/robot/enable", {}, "已触发真机使能"));
+$("robot-stop").addEventListener("click", () => mutate("robot-stop", "/api/robot/stop", {}, "已发送 Ctrl-C，正在退出真机客户端"));
 $("robot-emergency-stop").addEventListener("click", () => mutate("robot-emergency-stop", "/api/robot/emergency-stop", {}, "紧急停止已触发：D 禁用 → 保存 JSON → Ctrl-C"));
 $("infer-once").addEventListener("click", () => {
   try {
