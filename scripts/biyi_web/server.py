@@ -6,9 +6,11 @@ import argparse
 from collections import deque
 import contextlib
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
+from datetime import timezone
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer
 from io import BytesIO
 import ipaddress
 import json
@@ -24,7 +26,8 @@ import sys
 import threading
 import time
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 import numpy as np
@@ -66,18 +69,22 @@ def discover_checkpoints(root: Path, model_family: str = "pi05") -> list[dict]:
         stats = directory / "assets" / "biyi_stage1" / "norm_stats.json"
         stat = weights.stat()
         ready = stats.is_file() and stats.resolve().is_relative_to(root) and stat.st_size > 0
-        entries.append({
-            "id": str(directory.relative_to(root)),
-            "name": directory.name,
-            "group": str(directory.parent.relative_to(root)),
-            "path": str(directory),
-            "size_gb": round(stat.st_size / 1024**3, 2),
-            "modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
-            "ready": ready,
-            "reason": None if ready else "缺少有效权重或 assets/biyi_stage1/norm_stats.json",
-            "model_family": "pi05", "compatible": True,
-            "action_horizon": 50, "model_action_dim": 32,
-        })
+        entries.append(
+            {
+                "id": str(directory.relative_to(root)),
+                "name": directory.name,
+                "group": str(directory.parent.relative_to(root)),
+                "path": str(directory),
+                "size_gb": round(stat.st_size / 1024**3, 2),
+                "modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+                "ready": ready,
+                "reason": None if ready else "缺少有效权重或 assets/biyi_stage1/norm_stats.json",
+                "model_family": "pi05",
+                "compatible": True,
+                "action_horizon": 50,
+                "model_action_dim": 32,
+            }
+        )
     return sorted(entries, key=lambda item: item["modified"], reverse=True)
 
 
@@ -115,12 +122,14 @@ class EventLog:
     def __call__(self, source: str, message: str) -> None:
         with self.lock:
             self.sequence += 1
-            self.lines.append({
-                "id": self.sequence,
-                "time": datetime.now(timezone.utc).isoformat(),
-                "source": source,
-                "message": str(message).rstrip()[-5000:],
-            })
+            self.lines.append(
+                {
+                    "id": self.sequence,
+                    "time": datetime.now(timezone.utc).isoformat(),
+                    "source": source,
+                    "message": str(message).rstrip()[-5000:],
+                }
+            )
 
     def after(self, cursor: int) -> list[dict]:
         with self.lock:
@@ -199,7 +208,8 @@ class ManagedProcess:
                             try:
                                 saved = json.loads(line.partition("[WEB-CONTROL] emergency_saved ")[2])
                                 self.emergency.update(
-                                    phase="saved", snapshot=saved["path"],
+                                    phase="saved",
+                                    snapshot=saved["path"],
                                     snapshot_complete=bool(saved["snapshot_complete"]),
                                     error="; ".join(saved.get("errors", [])) or None,
                                 )
@@ -229,7 +239,9 @@ class ManagedProcess:
                             self.emergency["phase"] = "complete"
                         else:
                             self.emergency["phase"] = "failed"
-                            self.emergency["error"] = self.emergency["error"] or "客户端已退出，但未确认 JSON 保存后执行 Ctrl-C"
+                            self.emergency["error"] = (
+                                self.emergency["error"] or "客户端已退出，但未确认 JSON 保存后执行 Ctrl-C"
+                            )
                         if code != 0 or self.emergency["error"]:
                             self.state = "error"
                             self.error = self.emergency["error"] or f"紧急停止客户端异常退出（code={code}）"
@@ -248,7 +260,7 @@ class ManagedProcess:
             self.state = "enabling"
         self.log(self.name, "页面已触发原有 A-enable 顺序")
 
-    def stop(self, wait: bool = False) -> None:
+    def stop(self, *, wait: bool = False) -> None:
         with self.lock:
             process = self.process
             if process is None or process.poll() is not None:
@@ -380,7 +392,9 @@ class ControlApp:
                 checkpoint, details = model_catalog.resolve_g05_checkpoint(root, payload.get("checkpoint"))
             executable = model_catalog.policy_python(self.settings, family)
             if not Path(executable).is_file():
-                raise ValueError(f"{family} 的 Python 环境不存在：{executable}；请使用 --{family if family == 'g05' else 'policy'}-python 指定环境")
+                raise ValueError(
+                    f"{family} 的 Python 环境不存在：{executable}；请使用 --{family if family == 'g05' else 'policy'}-python 指定环境"
+                )
             mode = payload.get("mode", "standard")
             if mode not in ("standard", "rtc"):
                 raise ValueError("推理模式必须是 standard 或 rtc")
@@ -408,19 +422,46 @@ class ControlApp:
                 "resize_images": family == "pi05",
             }
             command = [
-                executable, "-u", "-m", module,
-                "--checkpoint-dir", str(checkpoint), "--device", device,
-                "--host", "127.0.0.1", "--port", str(self.settings.policy_port),
-                "--num-steps", str(steps), "--seed", str(seed),
+                executable,
+                "-u",
+                "-m",
+                module,
+                "--checkpoint-dir",
+                str(checkpoint),
+                "--device",
+                device,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(self.settings.policy_port),
+                "--num-steps",
+                str(steps),
+                "--seed",
+                str(seed),
             ]
             if family == "g05":
                 config["working_directory"] = str(self.settings.g05_root.resolve())
                 command = [
-                    executable, "-u", "-m", "scripts.biyi_web.serve_g05",
-                    "--g05-root", str(self.settings.g05_root.resolve()),
-                    "--checkpoint", str(checkpoint), "--mode", mode,
-                    "--device", device, "--host", "127.0.0.1", "--port", str(self.settings.policy_port),
-                    "--num-steps", str(steps), "--seed", str(seed),
+                    executable,
+                    "-u",
+                    "-m",
+                    "scripts.biyi_web.serve_g05",
+                    "--g05-root",
+                    str(self.settings.g05_root.resolve()),
+                    "--checkpoint",
+                    str(checkpoint),
+                    "--mode",
+                    mode,
+                    "--device",
+                    device,
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(self.settings.policy_port),
+                    "--num-steps",
+                    str(steps),
+                    "--seed",
+                    str(seed),
                 ]
             if mode == "rtc" and family == "pi05":
                 schedule = payload.get("schedule", "exp")
@@ -486,20 +527,46 @@ class ControlApp:
             max_steps = integer(payload.get("max_control_steps", 0), "最大执行 tick", 0, 10_000_000)
             serials = self.cameras.snapshot()["serials"]
             config = {
-                "prompt": prompt, "arm_ip": arm_ip, "arm_port": arm_port, "hand_port": hand_port,
-                "open_loop_horizon": horizon, "max_control_steps": max_steps,
-                "model_family": family, "action_horizon": action_horizon,
+                "prompt": prompt,
+                "arm_ip": arm_ip,
+                "arm_port": arm_port,
+                "hand_port": hand_port,
+                "open_loop_horizon": horizon,
+                "max_control_steps": max_steps,
+                "model_family": family,
+                "action_horizon": action_horizon,
             }
             command = [
-                self.settings.robot_python, "-u", "-m", "scripts.biyi_real.run_pi05_real",
-                "--server-host", "127.0.0.1", "--server-port", str(self.settings.policy_port),
-                "--avp-root", str(self.settings.avp_root),
-                "--head-serial", serials["head"], "--wrist-serial", serials["wrist"],
-                "--camera-url", f"http://127.0.0.1:{self.settings.port}",
-                "--emergency-snapshot-dir", str(self.settings.emergency_snapshot_dir.resolve()),
-                "--prompt", prompt, "--arm-ip", arm_ip, "--arm-port", str(arm_port),
-                "--hand-port", hand_port, "--open-loop-horizon", str(horizon),
-                "--max-control-steps", str(max_steps),
+                self.settings.robot_python,
+                "-u",
+                "-m",
+                "scripts.biyi_real.run_pi05_real",
+                "--server-host",
+                "127.0.0.1",
+                "--server-port",
+                str(self.settings.policy_port),
+                "--avp-root",
+                str(self.settings.avp_root),
+                "--head-serial",
+                serials["head"],
+                "--wrist-serial",
+                serials["wrist"],
+                "--camera-url",
+                f"http://127.0.0.1:{self.settings.port}",
+                "--emergency-snapshot-dir",
+                str(self.settings.emergency_snapshot_dir.resolve()),
+                "--prompt",
+                prompt,
+                "--arm-ip",
+                arm_ip,
+                "--arm-port",
+                str(arm_port),
+                "--hand-port",
+                hand_port,
+                "--open-loop-horizon",
+                str(horizon),
+                "--max-control-steps",
+                str(max_steps),
             ]
             self.robot.start(command, config, self.environment())
 
@@ -523,7 +590,9 @@ class ControlApp:
             observation = {
                 "state": state,
                 "images": {
-                    key: image_tools.resize_with_pad(frame.color_rgb, 224, 224) if family == "pi05" else frame.color_rgb.copy()
+                    key: image_tools.resize_with_pad(frame.color_rgb, 224, 224)
+                    if family == "pi05"
+                    else frame.color_rgb.copy()
                     for key, frame in frames.items()
                 },
                 "prompt": prompt,
@@ -542,7 +611,10 @@ class ControlApp:
             started = time.monotonic()
             with connect(
                 f"ws://127.0.0.1:{self.settings.policy_port}",
-                compression=None, max_size=None, open_timeout=10, close_timeout=3,
+                compression=None,
+                max_size=None,
+                open_timeout=10,
+                close_timeout=3,
             ) as connection:
                 metadata = msgpack_numpy.unpackb(connection.recv(timeout=10))
                 configured_family = self.model.config.get("model_family", "pi05")
@@ -570,7 +642,10 @@ class ControlApp:
             }
             with self.inference_lock:
                 self.inference = {"state": "done", "result": result, "error": None}
-            self.log("inference", f"{configured_family} 单次推理完成：[{horizon},17]，{result['latency_ms']} ms；未向真机发送动作")
+            self.log(
+                "inference",
+                f"{configured_family} 单次推理完成：[{horizon},17]，{result['latency_ms']} ms；未向真机发送动作",
+            )
         except Exception as exc:
             with self.inference_lock:
                 self.inference = {"state": "error", "result": None, "error": str(exc)}
@@ -671,9 +746,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _json(self, data: dict | list, status: int = 200) -> None:
-        self._send(json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), "application/json; charset=utf-8", status)
+        self._send(
+            json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), "application/json; charset=utf-8", status
+        )
 
-    def do_GET(self) -> None:
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler callback name.
         if not self._host_allowed():
             self._json({"error": "Host 不允许"}, 403)
             return
@@ -688,7 +765,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/checkpoints":
                 family = model_catalog.model_family(parse_qs(parsed.query).get("model_family", ["pi05"])[0])
                 root = model_catalog.checkpoint_root(app.settings, family)
-                self._json({"model_family": family, "checkpoint_root": str(root), "checkpoints": discover_checkpoints(root, family)})
+                self._json(
+                    {
+                        "model_family": family,
+                        "checkpoint_root": str(root),
+                        "checkpoints": discover_checkpoints(root, family),
+                    }
+                )
             elif path == "/api/devices":
                 self._json({"devices": app.cameras.devices()})
             elif path == "/api/logs":
@@ -704,24 +787,34 @@ class RequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("快照路径无效")
                 if snapshot.stat().st_size > 1_000_000:
                     raise ValueError("快照超出大小限制")
-                self._send(snapshot.read_bytes(), "application/json; charset=utf-8", headers={
-                    "Content-Disposition": f'attachment; filename="{snapshot.name}"',
-                })
+                self._send(
+                    snapshot.read_bytes(),
+                    "application/json; charset=utf-8",
+                    headers={
+                        "Content-Disposition": f'attachment; filename="{snapshot.name}"',
+                    },
+                )
             elif path.startswith("/api/cameras/raw/"):
                 key = path.rsplit("/", 1)[-1]
                 before = parse_qs(parsed.query).get("before_ns", [None])[0]
                 frame = app.cameras.frame(key, int(before) if before is not None else None)
                 output = BytesIO()
                 np.save(output, frame.color_rgb, allow_pickle=False)
-                self._send(output.getvalue(), "application/octet-stream", headers={
-                    "X-Frame-Timestamp-Ns": frame.host_receive_monotonic_ns,
-                    "X-Frame-Number": frame.frame_number,
-                })
+                self._send(
+                    output.getvalue(),
+                    "application/octet-stream",
+                    headers={
+                        "X-Frame-Timestamp-Ns": frame.host_receive_monotonic_ns,
+                        "X-Frame-Number": frame.frame_number,
+                    },
+                )
             elif path in ("/stream/head.mjpg", "/stream/wrist.mjpg"):
                 self._stream(path.split("/")[-1].split(".")[0])
             elif path in ("/", "/index.html", "/app.js", "/style.css"):
                 name = "index.html" if path == "/" else path[1:]
-                content_type = {"html": "text/html", "js": "text/javascript", "css": "text/css"}[name.rsplit(".", 1)[-1]]
+                content_type = {"html": "text/html", "js": "text/javascript", "css": "text/css"}[
+                    name.rsplit(".", 1)[-1]
+                ]
                 self._send((STATIC_ROOT / name).read_bytes(), content_type + "; charset=utf-8")
             elif path == "/favicon.ico":
                 self._send(b"", "image/x-icon", 204)
@@ -745,7 +838,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             jpeg = self.server.app.cameras.jpeg(key)
             if jpeg and jpeg[0] != number:
                 number, data = jpeg
-                self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(data)).encode() + b"\r\n\r\n")
+                self.wfile.write(
+                    b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(data)).encode() + b"\r\n\r\n"
+                )
                 self.wfile.write(data + b"\r\n")
                 self.wfile.flush()
                 idle_since = time.monotonic()
@@ -753,7 +848,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 return
             self.server.app.closing.wait(0.015)
 
-    def do_POST(self) -> None:
+    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler callback name.
         app = self.server.app
         origin = self.headers.get("Origin")
         if (

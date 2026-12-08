@@ -1,8 +1,8 @@
 import json
 from pathlib import Path
 import signal
-from types import SimpleNamespace
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -12,11 +12,14 @@ from scripts.biyi_real import emergency_stop
 
 def fake_hardware(events, *, modes=(7,) * 11, raw=None, hand_error=False):
     arm_q = np.linspace(-1.2, 1.3, 6)
-    hand_q = np.linspace(-.3, .8, 11) if raw is None else raw
+    hand_q = np.linspace(-0.3, 0.8, 11) if raw is None else raw
     arm_feedback = SimpleNamespace(q_rad=arm_q.copy(), valid=True, received_monotonic_ns=time.monotonic_ns())
     hand_feedback = SimpleNamespace(
-        sdk_callback_positions_rad=np.asarray(hand_q).copy(), joint_modes=modes, valid=True,
-        received_monotonic_ns=time.monotonic_ns(), canonical_valid=False,
+        sdk_callback_positions_rad=np.asarray(hand_q).copy(),
+        joint_modes=modes,
+        valid=True,
+        received_monotonic_ns=time.monotonic_ns(),
+        canonical_valid=False,
         feedback_domain="MODE7_JOINT_POSITION_CANDIDATE",
     )
 
@@ -78,9 +81,13 @@ def run_stop(tmp_path, events, hardware):
             events.append("ctrl_c_announced")
 
     emergency_stop.finish_emergency_stop(
-        arm_backend=arm, hand_backend=hand, hand_driver=driver,
-        hand_command=np.ones(11) * 42, directory=tmp_path,
-        emit=emit, interrupt=lambda: events.append("SIGINT"),
+        arm_backend=arm,
+        hand_backend=hand,
+        hand_driver=driver,
+        hand_command=np.ones(11) * 42,
+        directory=tmp_path,
+        emit=emit,
+        interrupt=lambda: events.append("SIGINT"),
     )
     return saved
 
@@ -91,13 +98,20 @@ def test_d_disarm_then_durable_json_then_ctrl_c_uses_boundary_feedback(tmp_path)
     saved = run_stop(tmp_path, events, hardware)
     record = saved["record"]
     assert events == [
-        "sample_arm", "sample_hand", "hand_disable", "arm_disable", "arm_slow_stop",
-        "disarmed", "saved", "ctrl_c_announced", "SIGINT",
+        "sample_arm",
+        "sample_hand",
+        "hand_disable",
+        "arm_disable",
+        "arm_slow_stop",
+        "disarmed",
+        "saved",
+        "ctrl_c_announced",
+        "SIGINT",
     ]
     np.testing.assert_allclose(record["arm_joint_angles_rad"], hardware[3])
     np.testing.assert_allclose(record["hand_joint_angles_rad"], hardware[4])
     assert record["state17_rad"] == record["arm_joint_angles_rad"] + record["hand_joint_angles_rad"]
-    assert record["hand_last_command_rad"] == [42.] * 11
+    assert record["hand_last_command_rad"] == [42.0] * 11
     assert record["unit"] == "rad"
     assert record["snapshot_complete"]
     assert len(record["hand_joint_names"]) == 11
@@ -106,13 +120,13 @@ def test_d_disarm_then_durable_json_then_ctrl_c_uses_boundary_feedback(tmp_path)
     assert list(tmp_path.glob("*.tmp")) == []
 
 
-@pytest.mark.parametrize("modes,raw", [((0,) * 11, None), ((7,) * 11, np.full(11, np.nan))])
+@pytest.mark.parametrize(("modes", "raw"), [((0,) * 11, None), ((7,) * 11, np.full(11, np.nan))])
 def test_invalid_hand_feedback_is_explicit_and_never_replaced_by_command(tmp_path, modes, raw):
     events = []
     saved = run_stop(tmp_path, events, fake_hardware(events, modes=modes, raw=raw))
     record = saved["record"]
     assert record["hand_joint_angles_rad"] == [None] * 11
-    assert record["hand_last_command_rad"] == [42.] * 11
+    assert record["hand_last_command_rad"] == [42.0] * 11
     assert not record["snapshot_complete"]
     assert any("hand_feedback" in error for error in record["errors"])
     assert events[-1] == "SIGINT"
@@ -182,10 +196,20 @@ def test_real_runner_handles_emergency_during_initialization(tmp_path, monkeypat
 
     monkeypatch.setattr(run_pi05_real, "_bootstrap_import_paths", lambda root: None)
     monkeypatch.setattr(run_pi05_real, "_load_runtime_dependencies", interrupt_dependency_loading)
-    run_pi05_real.main([
-        "--prompt", "test", "--head-serial", "head", "--wrist-serial", "wrist",
-        "--camera-url", "http://127.0.0.1:7860", "--emergency-snapshot-dir", str(tmp_path),
-    ])
+    run_pi05_real.main(
+        [
+            "--prompt",
+            "test",
+            "--head-serial",
+            "head",
+            "--wrist-serial",
+            "wrist",
+            "--camera-url",
+            "http://127.0.0.1:7860",
+            "--emergency-snapshot-dir",
+            str(tmp_path),
+        ]
+    )
     output = capsys.readouterr().out
     assert output.index("emergency_disarmed") < output.index("emergency_saved ") < output.index("emergency_ctrl_c")
     record = json.loads(next(tmp_path.glob("*.json")).read_text())

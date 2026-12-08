@@ -42,8 +42,7 @@ REAL_STARTUP_ARM_SPEED_PERCENT = 25
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Run pi05/g05 17D checkpoint actions on RM65 + SG100 "
-            "(arm joint radians; hand SG100 SDK-user radians)."
+            "Run pi05/g05 17D checkpoint actions on RM65 + SG100 " "(arm joint radians; hand SG100 SDK-user radians)."
         )
     )
     parser.add_argument("--prompt", required=True, help="Task instruction sent to the selected policy")
@@ -207,7 +206,9 @@ def _make_observation(
             # Client-side resize is the same helper used by official OpenPI
             # examples and avoids sending two full 640x480 frames.
             "head": image_tools.resize_with_pad(head.color_rgb, 224, 224) if resize_images else head.color_rgb.copy(),
-            "wrist": image_tools.resize_with_pad(wrist.color_rgb, 224, 224) if resize_images else wrist.color_rgb.copy(),
+            "wrist": image_tools.resize_with_pad(wrist.color_rgb, 224, 224)
+            if resize_images
+            else wrist.color_rgb.copy(),
         },
         "prompt": prompt,
     }

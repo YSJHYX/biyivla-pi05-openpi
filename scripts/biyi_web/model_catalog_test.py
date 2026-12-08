@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 import socket
 import sys
 import threading
@@ -30,8 +29,13 @@ def make_g05_checkpoint(root, *, compatible=True, horizon=32, nested_stats=True)
     weights.parent.mkdir(parents=True)
     weights.write_bytes(b"fake test weights; never deserialized")
     config = {
-        "model": {"processor": {"_target_": "g05.data_processor.processor.rm65_sg100_processor.RM65SG100Processor"
-            if compatible else "g05.data_processor.processor.galaxea_cot_processor.GalaxeaCoTProcessor"}},
+        "model": {
+            "processor": {
+                "_target_": "g05.data_processor.processor.rm65_sg100_processor.RM65SG100Processor"
+                if compatible
+                else "g05.data_processor.processor.galaxea_cot_processor.GalaxeaCoTProcessor"
+            }
+        },
         "data": {"action_size": horizon},
     }
     (run / ".hydra").mkdir()
@@ -46,8 +50,11 @@ def settings(tmp_path):
     source = tmp_path / "TestVLA"
     source.mkdir()
     return Settings(
-        checkpoint_root=tmp_path / "pi05_checkpoints", g05_root=source, g05_python=sys.executable,
-        policy_python=sys.executable, emergency_snapshot_dir=tmp_path / "snapshots",
+        checkpoint_root=tmp_path / "pi05_checkpoints",
+        g05_root=source,
+        g05_python=sys.executable,
+        policy_python=sys.executable,
+        emergency_snapshot_dir=tmp_path / "snapshots",
     )
 
 
@@ -70,7 +77,8 @@ def test_g05_discovery_and_resolution_use_its_own_format(settings, nested_stats)
     (root / "action_tokenizer.pt").write_bytes(b"not a policy")
     entries = discover_checkpoints(root, "g05")
     assert len(entries) == 1
-    assert entries[0]["ready"] and entries[0]["compatible"]
+    assert entries[0]["ready"]
+    assert entries[0]["compatible"]
     assert entries[0]["action_horizon"] == 32
     assert entries[0]["id"] == "g05-run/checkpoints/step_6000.pt"
     assert model_catalog.resolve_g05_checkpoint(root, entries[0]["id"])[0] == weights
@@ -80,7 +88,8 @@ def test_g05_base_checkpoint_is_visible_but_cannot_drive_rm65(settings):
     root = settings.g05_root / "checkpoint"
     weights = make_g05_checkpoint(root, compatible=False)
     entry = discover_checkpoints(root, "g05")[0]
-    assert entry["ready"] and not entry["compatible"]
+    assert entry["ready"]
+    assert not entry["compatible"]
     with pytest.raises(ValueError, match="基座"):
         model_catalog.resolve_g05_checkpoint(root, str(weights.relative_to(root)))
 
@@ -136,7 +145,9 @@ def test_g05_launches_adapter_in_testvla_environment(settings, monkeypatch, mode
     weights = make_g05_checkpoint(root)
     app = ControlApp(settings)
     observed = {}
-    monkeypatch.setattr(app.model, "start", lambda command, config, env: observed.update(command=command, config=config, env=env))
+    monkeypatch.setattr(
+        app.model, "start", lambda command, config, env: observed.update(command=command, config=config, env=env)
+    )
     monkeypatch.setattr(app, "_watch_model", lambda process: None)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -192,7 +203,7 @@ def test_g05_action_chunk_alignment_keeps_real_32_step_horizon():
         buffer.next_action()
     assert buffer.install_response(second, request_tick=tick) == 3
     np.testing.assert_array_equal(buffer.next_action(), second[3])
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Expected policy action shape"):
         buffer.install_initial(np.zeros((50, 17)))
 
 
@@ -206,7 +217,13 @@ def test_g05_metadata_and_prefix_rtc_are_distinct():
 def test_g05_observation_preserves_raw_rgb_and_physical_channel_order():
     state = np.linspace(-1, 1, 17, dtype=np.float32)
     images = {key: np.full((480, 640, 3), color, np.uint8) for key, color in (("head", 10), ("wrist", 20))}
-    meta = {"images": [{"key": "head"}, {"key": "wrist"}, {"key": "missing_right_wrist", "dummy": True, "shape": [3, 256, 256]}]}
+    meta = {
+        "images": [
+            {"key": "head"},
+            {"key": "wrist"},
+            {"key": "missing_right_wrist", "dummy": True, "shape": [3, 256, 256]},
+        ]
+    }
     raw = g05_observation({"state": state, "images": images, "prompt": "pick basket"}, meta)
     np.testing.assert_array_equal(raw["state"]["arm"], state[:6])
     np.testing.assert_array_equal(raw["state"]["hand_thumb_index"], state[6:12])
@@ -218,10 +235,10 @@ def test_g05_observation_preserves_raw_rgb_and_physical_channel_order():
 
 
 def test_g05_physical_parts_are_not_padded_or_sign_flipped():
-    parts = {key: np.full((1, 32, end - start), start - 1., np.float32) for key, start, end in model_catalog.G05_PARTS}
+    parts = {key: np.full((1, 32, end - start), start - 1.0, np.float32) for key, start, end in model_catalog.G05_PARTS}
     actions = physical_actions(parts, 32)
     assert actions.shape == (32, 17)
-    np.testing.assert_array_equal(actions[0], [-1.] * 6 + [5.] * 6 + [11.] * 5)
+    np.testing.assert_array_equal(actions[0], [-1.0] * 6 + [5.0] * 6 + [11.0] * 5)
     del parts["arm"]
     with pytest.raises(ValueError, match="缺少物理部件"):
         physical_actions(parts, 32)
@@ -242,20 +259,27 @@ def test_g05_policy_sessions_keep_history_isolated_and_translate_timing():
     parts = {key: np.zeros((1, 32, end - start), np.float32) for key, start, end in model_catalog.G05_PARTS}
     processor = SimpleNamespace(shape_meta={"images": [{"key": "head"}, {"key": "wrist"}]})
     native = SimpleNamespace(
-        resolve_processor=lambda processor, raw: processor, ChunkedPolicyWrapper=History,
-        _parse_task_and_plan=lambda raw: None, build_obs_dict=lambda raw, processor, **kwargs: raw,
+        resolve_processor=lambda processor, raw: processor,
+        ChunkedPolicyWrapper=History,
+        _parse_task_and_plan=lambda raw: None,
+        build_obs_dict=lambda raw, processor, **kwargs: raw,
     )
     inferencer = SimpleNamespace(infer_with_timing=lambda obs: ([parts], {"infer_ms": 5}))
     policy = G05Policy(native, processor, inferencer, 32, "rtc")
     session = policy.new_session()
-    observation = {"state": np.zeros(17), "images": {key: np.zeros((480, 640, 3), np.uint8) for key in ("head", "wrist")}, "prompt": "test"}
+    observation = {
+        "state": np.zeros(17),
+        "images": {key: np.zeros((480, 640, 3), np.uint8) for key in ("head", "wrist")},
+        "prompt": "test",
+    }
     response = session.infer(observation)
     assert response["actions"].shape == (32, 17)
     assert response["policy_timing"]["infer_ms"] == 5
     assert policy.metadata["rtc"] is False
     assert policy.metadata["execution_horizon"] == 1
-    assert not policy.history._frame_buffers
-    assert session.history._frame_buffers
+    # Inspect the native history buffers to verify connection isolation.
+    assert not policy.history._frame_buffers  # noqa: SLF001
+    assert session.history._frame_buffers  # noqa: SLF001
 
 
 def test_g05_venv_launcher_symlink_is_not_resolved_outside_environment(settings, tmp_path):
@@ -267,7 +291,7 @@ def test_g05_venv_launcher_symlink_is_not_resolved_outside_environment(settings,
     assert model_catalog.policy_python(settings, "g05") != str(launcher.resolve())
 
 
-@pytest.mark.parametrize("mode,window", [("standard", 8), ("rtc", 1)])
+@pytest.mark.parametrize(("mode", "window"), [("standard", 8), ("rtc", 1)])
 def test_g05_robot_controls_use_current_family_and_real_horizon(settings, monkeypatch, mode, window):
     app = ControlApp(settings)
     app.model.config = {"model_family": "g05", "action_horizon": 32, "mode": mode}
@@ -276,7 +300,9 @@ def test_g05_robot_controls_use_current_family_and_real_horizon(settings, monkey
     monkeypatch.setattr(app.cameras, "frame", lambda *args: object())
     monkeypatch.setattr(app.cameras, "snapshot", lambda: {"serials": {"head": "H", "wrist": "W"}})
     observed = {}
-    monkeypatch.setattr(app.robot, "start", lambda command, config, env: observed.update(command=command, config=config))
+    monkeypatch.setattr(
+        app.robot, "start", lambda command, config, env: observed.update(command=command, config=config)
+    )
     app.start_robot({"model_family": "g05", "prompt": "pick basket", "open_loop_horizon": 8})
     command = observed["command"]
     assert command[command.index("--open-loop-horizon") + 1] == str(window)
@@ -287,9 +313,10 @@ def test_g05_robot_controls_use_current_family_and_real_horizon(settings, monkey
 
 @pytest.mark.parametrize("fresh", [True, False])
 def test_g05_robot_state_uses_mode7_feedback_and_raw_images(fresh):
-    state = np.linspace(-.5, .5, 17)
+    state = np.linspace(-0.5, 0.5, 17)
     feedback = SimpleNamespace(
-        valid=True, joint_modes=(7,) * 11,
+        valid=True,
+        joint_modes=(7,) * 11,
         received_monotonic_ns=time.monotonic_ns() - (0 if fresh else 1_000_000_000),
         sdk_callback_positions_rad=state[6:].copy(),
     )
@@ -297,16 +324,22 @@ def test_g05_robot_state_uses_mode7_feedback_and_raw_images(fresh):
     arm = SimpleNamespace(joint_state=lambda: SimpleNamespace(valid=True, q_rad=state[:6]))
     frame = SimpleNamespace(color_rgb=np.zeros((480, 640, 3), np.uint8))
     camera = SimpleNamespace(latest_before=lambda now: frame)
-    arguments = dict(
-        arm_backend=arm, hand_state_proxy=np.full(11, 42.), head_camera=camera, wrist_camera=camera,
-        image_tools=None, prompt="pick basket", resize_images=False,
-        hand_driver=driver, hand_state_source="sdk_mode7_feedback",
-    )
+    arguments = {
+        "arm_backend": arm,
+        "hand_state_proxy": np.full(11, 42.0),
+        "head_camera": camera,
+        "wrist_camera": camera,
+        "image_tools": None,
+        "prompt": "pick basket",
+        "resize_images": False,
+        "hand_driver": driver,
+        "hand_state_source": "sdk_mode7_feedback",
+    }
     if fresh:
-        observation, source = run_pi05_real._make_observation(**arguments)
+        observation, source = run_pi05_real._make_observation(**arguments)  # noqa: SLF001 - Exercise observation assembly.
         np.testing.assert_allclose(observation["state"], state, atol=1e-7)
         assert source == "sdk_mode7_feedback"
         assert observation["images"]["head"].shape == (480, 640, 3)
     else:
         with pytest.raises(RuntimeError, match="stale"):
-            run_pi05_real._make_observation(**arguments)
+            run_pi05_real._make_observation(**arguments)  # noqa: SLF001 - Exercise observation assembly.

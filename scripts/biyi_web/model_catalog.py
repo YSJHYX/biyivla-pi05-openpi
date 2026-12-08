@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
+from datetime import timezone
 import json
 from pathlib import Path
 from typing import Any
@@ -39,17 +40,20 @@ def policy_python(settings, family: str) -> str:
 
 
 def model_descriptions(settings) -> list[dict]:
-    return [{
-        "id": family,
-        "label": "π0.5 · pi05" if family == "pi05" else "G0.5 · g05",
-        "checkpoint_root": str(checkpoint_root(settings, family)),
-        "policy_python": policy_python(settings, family),
-        "environment_ready": Path(policy_python(settings, family)).is_file(),
-        "default_action_horizon": 50 if family == "pi05" else 32,
-        "model_action_dim": 32 if family == "pi05" else 27,
-        "rtc_strategy": "prefix_guidance" if family == "pi05" else "recompute",
-        "resize_images": family == "pi05",
-    } for family in MODEL_FAMILIES]
+    return [
+        {
+            "id": family,
+            "label": "π0.5 · pi05" if family == "pi05" else "G0.5 · g05",
+            "checkpoint_root": str(checkpoint_root(settings, family)),
+            "policy_python": policy_python(settings, family),
+            "environment_ready": Path(policy_python(settings, family)).is_file(),
+            "default_action_horizon": 50 if family == "pi05" else 32,
+            "model_action_dim": 32 if family == "pi05" else 27,
+            "rtc_strategy": "prefix_guidance" if family == "pi05" else "recompute",
+            "resize_images": family == "pi05",
+        }
+        for family in MODEL_FAMILIES
+    ]
 
 
 def _inside_file(path: Path, root: Path) -> bool:
@@ -94,13 +98,17 @@ def inspect_g05_checkpoint(path: Path, root: Path) -> dict:
             stats = json.load(source)
         stats = stats.get("rm65_sg100", stats)
         compatible_stats = all(
-            all(key in stats.get(domain, {}) for key, _, _ in G05_PARTS)
-            for domain in ("action", "state")
+            all(key in stats.get(domain, {}) for key, _, _ in G05_PARTS) for domain in ("action", "state")
         )
         compatible = compatible_processor and compatible_stats
         return {
-            **details, "ready": True, "run_dir": str(run), "compatible": compatible,
-            "reason": None if compatible else "这是基座或其他机器人的权重；需要 RM65SG100Processor 与本任务的 17 维统计量",
+            **details,
+            "ready": True,
+            "run_dir": str(run),
+            "compatible": compatible,
+            "reason": None
+            if compatible
+            else "这是基座或其他机器人的权重；需要 RM65SG100Processor 与本任务的 17 维统计量",
         }
     except (ValueError, TypeError, AttributeError, KeyError, OSError, yaml.YAMLError) as exc:
         return {**details, "reason": f"g05 配置/统计量无法读取：{exc}"}
@@ -118,13 +126,18 @@ def discover_g05_checkpoints(root: Path) -> list[dict]:
             continue
         stat = path.stat()
         details = inspect_g05_checkpoint(path, root)
-        result.append({
-            "id": str(path.relative_to(root)), "name": path.parent.parent.name + "/" + path.name,
-            "group": str(path.parent.relative_to(root)), "path": str(path.resolve()),
-            "size_gb": round(stat.st_size / 1024**3, 2),
-            "modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
-            "model_family": "g05", **details,
-        })
+        result.append(
+            {
+                "id": str(path.relative_to(root)),
+                "name": path.parent.parent.name + "/" + path.name,
+                "group": str(path.parent.relative_to(root)),
+                "path": str(path.resolve()),
+                "size_gb": round(stat.st_size / 1024**3, 2),
+                "modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+                "model_family": "g05",
+                **details,
+            }
+        )
     return sorted(result, key=lambda entry: entry["modified"], reverse=True)
 
 

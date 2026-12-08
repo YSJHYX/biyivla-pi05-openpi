@@ -11,9 +11,9 @@ from openpi.models import model as _model
 from openpi.training import config as _config
 from openpi.training import data_loader as _data_loader
 from scripts import train_pytorch
+from scripts.biyi.preflight_pi05_stage1 import check_formal_recipe
 from scripts.train_pytorch import _mean_loss_for_logging
 from scripts.train_pytorch import _should_save_checkpoint
-from scripts.biyi.preflight_pi05_stage1 import check_formal_recipe
 
 
 @pytest.mark.parametrize(
@@ -101,7 +101,9 @@ def test_stage1_asset_id_is_independent_of_repo(monkeypatch, tmp_path, repo_id):
     ],
 )
 def test_checkpoint_steps_include_exact_final_step(num_train_steps, save_interval, expected):
-    saves = [step for step in range(num_train_steps + 1) if _should_save_checkpoint(step, num_train_steps, save_interval)]
+    saves = [
+        step for step in range(num_train_steps + 1) if _should_save_checkpoint(step, num_train_steps, save_interval)
+    ]
     assert saves == expected
     assert 999 not in saves
     assert 9999 not in saves

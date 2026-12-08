@@ -7,7 +7,8 @@ missing measured feedback.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
+from datetime import timezone
 import json
 import os
 from pathlib import Path
@@ -21,8 +22,17 @@ import numpy as np
 
 DEFAULT_SNAPSHOT_DIR = Path(__file__).resolve().parents[2] / "data" / "emergency_stops"
 HAND_JOINT_NAMES = (
-    "thumb_j1", "thumb_j2", "thumb_j3", "index_j1", "index_j2", "index_j3",
-    "middle_j1", "middle_j2", "little_j1", "little_j2", "little_j3",
+    "thumb_j1",
+    "thumb_j2",
+    "thumb_j3",
+    "index_j1",
+    "index_j2",
+    "index_j3",
+    "middle_j1",
+    "middle_j2",
+    "little_j1",
+    "little_j2",
+    "little_j3",
 )
 
 
@@ -144,7 +154,9 @@ def _save_snapshot(directory: Path, record: dict) -> Path:
     destination = directory / f"emergency_{stamp}_{uuid4().hex[:8]}.json"
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False) as output:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False
+        ) as output:
             temporary = Path(output.name)
             json.dump(record, output, ensure_ascii=False, allow_nan=False, indent=2)
             output.write("\n")
@@ -183,13 +195,22 @@ def finish_emergency_stop(
         emit("[WEB-CONTROL] emergency_disarmed", flush=True)
         try:
             path = _save_snapshot(Path(directory), record)
-            emit("[WEB-CONTROL] emergency_saved " + json.dumps({
-                "path": str(path),
-                "snapshot_complete": record["snapshot_complete"],
-                "errors": record["errors"],
-            }, ensure_ascii=False), flush=True)
+            emit(
+                "[WEB-CONTROL] emergency_saved "
+                + json.dumps(
+                    {
+                        "path": str(path),
+                        "snapshot_complete": record["snapshot_complete"],
+                        "errors": record["errors"],
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
         except Exception as exc:
-            emit("[WEB-CONTROL] emergency_save_failed " + json.dumps({"error": str(exc)}, ensure_ascii=False), flush=True)
+            emit(
+                "[WEB-CONTROL] emergency_save_failed " + json.dumps({"error": str(exc)}, ensure_ascii=False), flush=True
+            )
         emit("[WEB-CONTROL] emergency_ctrl_c", flush=True)
         if interrupt is None:
             signal.raise_signal(signal.SIGINT)

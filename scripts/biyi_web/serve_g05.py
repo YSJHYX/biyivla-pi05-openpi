@@ -49,7 +49,9 @@ def g05_observation(observation: dict, shape_meta: dict) -> dict:
     return {
         "images": images,
         "state": {key: state[start:end].copy() for key, start, end in G05_PARTS},
-        "task": prompt, "embodiment_type": "rm65_sg100", "frequency": 30,
+        "task": prompt,
+        "embodiment_type": "rm65_sg100",
+        "frequency": 30,
     }
 
 
@@ -80,13 +82,18 @@ class G05Policy:
         self.sub_processor = native.resolve_processor(processor, {"embodiment_type": "rm65_sg100"})
         self.history = native.ChunkedPolicyWrapper(inferencer, processor, action_steps=1)
         self.metadata = {
-            "model_family": "g05", "model_action_dim": 27, "physical_action_dim": 17,
-            "action_horizon": horizon, "observation_contract": "BIYIVLA-PI05-OPENPI",
+            "model_family": "g05",
+            "model_action_dim": 27,
+            "physical_action_dim": 17,
+            "action_horizon": horizon,
+            "observation_contract": "BIYIVLA-PI05-OPENPI",
             "resize_images": False,
             "hand_state_source": "sdk_mode7_feedback",
             # g05's deployment "RTC" is recomputing each call, not pi05's
             # previous-tail guidance. Never advertise guidance support.
-            "rtc": False, "rtc_strategy": "recompute", "inference_mode": mode,
+            "rtc": False,
+            "rtc_strategy": "recompute",
+            "inference_mode": mode,
             "execution_horizon": 1 if mode == "rtc" else None,
         }
 
@@ -97,18 +104,21 @@ class G05Policy:
         if "rtc" in observation:
             raise ValueError("g05 不接受 pi05 的 action_prefix 引导；g05 RTC 使用逐次重算")
         raw = g05_observation(observation, self.sub_processor.shape_meta)
-        self.native._parse_task_and_plan(raw)
-        self.history._update_buffers(raw)
+        # TestVLA exposes its task/history adapter through these private APIs.
+        self.native._parse_task_and_plan(raw)  # noqa: SLF001
+        self.history._update_buffers(raw)  # noqa: SLF001
         inputs = self.native.build_obs_dict(
-            raw, self.processor,
-            frame_buffers=self.history._frame_buffers,
-            state_buffers=self.history._state_buffers,
+            raw,
+            self.processor,
+            frame_buffers=self.history._frame_buffers,  # noqa: SLF001
+            state_buffers=self.history._state_buffers,  # noqa: SLF001
         )
         predictions, timing = self.inferencer.infer_with_timing([inputs])
         output = {
             "actions": physical_actions(predictions[0], self.horizon),
             "policy_timing": timing,
-            "model_family": "g05", "inference_mode": self.mode,
+            "model_family": "g05",
+            "inference_mode": self.mode,
         }
         if isinstance(predictions[0].get("_cot_text"), str):
             output["cot_text"] = predictions[0]["_cot_text"]
@@ -126,9 +136,13 @@ def load_policy(args) -> G05Policy:
     native = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(native)
     run = native.find_run_dir(str(args.checkpoint))
-    cfg = native.load_config_from_run_dir(run, str(args.checkpoint), [
-        f"model.model_arch.fm.num_flow_samples={args.num_steps}",
-    ])
+    cfg = native.load_config_from_run_dir(
+        run,
+        str(args.checkpoint),
+        [
+            f"model.model_arch.fm.num_flow_samples={args.num_steps}",
+        ],
+    )
     override = cfg.data.get("processors", {}).get("rm65_sg100", {})
     target = str(override.get("_target_", cfg.model.processor.get("_target_", "")))
     if not target.endswith(".RM65SG100Processor"):

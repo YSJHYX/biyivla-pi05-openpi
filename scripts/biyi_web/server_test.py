@@ -7,8 +7,10 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from typing import ClassVar
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import Request
+from urllib.request import urlopen
 
 import numpy as np
 import pytest
@@ -45,7 +47,7 @@ def make_checkpoint(root, name="run/9747"):
 
 
 class FakeCamera:
-    instances = []
+    instances: ClassVar[list["FakeCamera"]] = []
 
     def __init__(self, **kwargs):
         self.config = kwargs
@@ -75,7 +77,8 @@ def app(tmp_path):
     log = EventLog()
     cameras = CameraHub(Path("/unused"), log, camera_factory=FakeCamera)
     settings = Settings(
-        checkpoint_root=tmp_path / "checkpoints", policy_python=sys.executable,
+        checkpoint_root=tmp_path / "checkpoints",
+        policy_python=sys.executable,
         emergency_snapshot_dir=tmp_path / "emergency_stops",
     )
     settings.checkpoint_root.mkdir()
@@ -110,7 +113,7 @@ def test_discovery_marks_incomplete_and_rejects_path_escape(tmp_path):
         resolve_checkpoint(root, "../../outside")
     outside = make_checkpoint(tmp_path / "outside")
     (root / "escape").symlink_to(outside, target_is_directory=True)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="目录内"):
         resolve_checkpoint(root, "escape")
     assert len(discover_checkpoints(root)) == 2
 
@@ -123,13 +126,13 @@ def test_weights_symlink_outside_checkpoint_root_is_not_exposed(tmp_path):
     (checkpoint / "model.safetensors").unlink()
     (checkpoint / "model.safetensors").symlink_to(outside)
     assert discover_checkpoints(root) == []
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="目录外"):
         resolve_checkpoint(root, "run/9747")
 
 
 @pytest.mark.parametrize("value", [True, 1.5, None, "nan", -1, 101])
 def test_integer_validation(value):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="steps 必须是"):
         integer(value, "steps", 1, 100)
 
 
@@ -158,10 +161,11 @@ def test_shared_camera_roundtrip_is_lossless_and_opens_only_two_devices(http_app
 def test_stale_frames_are_not_available_for_inference_or_live_preview(app):
     app.cameras.start("head", "wrist")
     eventually(lambda: app.cameras.snapshot()["state"] == "running" and app.cameras.jpeg("head"))
-    camera = app.cameras._cameras["head"]
+    # Inject stale capture state into the camera owner's internal cache.
+    camera = app.cameras._cameras["head"]  # noqa: SLF001
     camera.timestamp -= 2_000_000_000
-    with app.cameras._lock:
-        app.cameras._metrics["head"]["timestamp_ns"] = camera.timestamp
+    with app.cameras._lock:  # noqa: SLF001
+        app.cameras._metrics["head"]["timestamp_ns"] = camera.timestamp  # noqa: SLF001
     with pytest.raises(ValueError, match="新鲜"):
         app.cameras.frame("head")
     assert app.cameras.jpeg("head") is None
@@ -175,7 +179,7 @@ def test_second_camera_failure_releases_first_camera(app):
                 raise RuntimeError("camera busy")
             super().start()
 
-    app.cameras._factory = FailWrist
+    app.cameras._factory = FailWrist  # noqa: SLF001 - Inject a failing camera factory.
     before = len(FakeCamera.instances)
     app.cameras.start("head", "wrist")
     eventually(lambda: app.cameras.snapshot()["state"] == "error")
@@ -183,9 +187,11 @@ def test_second_camera_failure_releases_first_camera(app):
     assert app.cameras.snapshot()["error"] == "camera busy"
 
 
-@pytest.mark.parametrize("url", ["https://127.0.0.1", "http://192.168.1.2:7860", "http://localhost/path", "http://user@localhost"])
+@pytest.mark.parametrize(
+    "url", ["https://127.0.0.1", "http://192.168.1.2:7860", "http://localhost/path", "http://user@localhost"]
+)
 def test_remote_camera_requires_same_machine_url(url):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="--camera-url"):
         RemoteCamera(base_url=url, role="head", serial="1", expected_model="RealSense D455")
 
 
@@ -205,9 +211,15 @@ def test_http_static_routes_and_control_origin(http_app):
         with pytest.raises(HTTPError) as error:
             urlopen(request)
         assert error.value.code == 403
-    request = Request(f"{base}/api/model/stop", data=b"{}", headers={
-        "Content-Type": "application/json", "X-Control-Token": app.token, "Origin": base,
-    })
+    request = Request(
+        f"{base}/api/model/stop",
+        data=b"{}",
+        headers={
+            "Content-Type": "application/json",
+            "X-Control-Token": app.token,
+            "Origin": base,
+        },
+    )
     with urlopen(request) as response:
         assert response.status == 202
 
@@ -240,7 +252,7 @@ def test_process_waits_for_enable_and_stops_through_sigint():
 @pytest.mark.parametrize("phase", ["starting", "awaiting_enable", "running"])
 def test_http_normal_stop_sends_ctrl_c_without_emergency_snapshot(http_app, phase):
     app, base = http_app
-    code = '''
+    code = """
 import signal, sys, time
 from pathlib import Path
 
@@ -262,13 +274,22 @@ except KeyboardInterrupt:
     time.sleep(.05)
 finally:
     print('TEST_TEARDOWN_COMPLETE', flush=True)
-'''
-    app.robot.start([
-        sys.executable, "-u", "-c", code, phase, str(app.settings.emergency_snapshot_dir),
-    ], {}, {})
-    eventually(lambda: app.robot.state == phase and any(
-        "TEST_STOP_READY" in item["message"] for item in app.log.after(0)
-    ))
+"""
+    app.robot.start(
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            code,
+            phase,
+            str(app.settings.emergency_snapshot_dir),
+        ],
+        {},
+        {},
+    )
+    eventually(
+        lambda: app.robot.state == phase and any("TEST_STOP_READY" in item["message"] for item in app.log.after(0))
+    )
     # Stop the current robot even if the model/cameras aren't running and the
     # browser's model selection is stale. No prompt or state17 is required.
     app.model.config = {"model_family": "g05"}
@@ -279,9 +300,15 @@ finally:
     assert error.value.code == 403
     assert app.robot.active
     for _ in range(2):
-        request = Request(f"{base}/api/robot/stop", data=body, headers={
-            "Content-Type": "application/json", "X-Control-Token": app.token, "Origin": base,
-        })
+        request = Request(
+            f"{base}/api/robot/stop",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Control-Token": app.token,
+                "Origin": base,
+            },
+        )
         with urlopen(request) as response:
             assert response.status == 202
             assert json.load(response) == {"ok": True}
@@ -300,11 +327,13 @@ finally:
 def test_robot_blocks_model_camera_stop_and_extra_inference(app, monkeypatch, route):
     monkeypatch.setattr(ManagedProcess, "active", property(lambda self: True))
     app.model.state = "running"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="真机"):
         app.mutate(route, {})
 
 
-@pytest.mark.parametrize("mode,module", [("standard", "scripts.biyi.infer_pi05"), ("rtc", "scripts.biyi.infer_pi05_rtc")])
+@pytest.mark.parametrize(
+    ("mode", "module"), [("standard", "scripts.biyi.infer_pi05"), ("rtc", "scripts.biyi.infer_pi05_rtc")]
+)
 def test_model_launch_uses_selected_script_and_checkpoint(app, monkeypatch, mode, module):
     make_checkpoint(app.settings.checkpoint_root)
     observed = {}
@@ -325,7 +354,7 @@ def test_model_launch_uses_selected_script_and_checkpoint(app, monkeypatch, mode
     assert "packages/openpi-client/src" in observed["env"]["PYTHONPATH"]
 
 
-@pytest.mark.parametrize("family,horizon", [("pi05", 50), ("g05", 32)])
+@pytest.mark.parametrize(("family", "horizon"), [("pi05", 50), ("g05", 32)])
 def test_single_inference_uses_real_websocket_contract_and_current_frames(app, monkeypatch, family, horizon):
     from openpi_client import msgpack_numpy
     from websockets.sync.server import serve
@@ -333,10 +362,16 @@ def test_single_inference_uses_real_websocket_contract_and_current_frames(app, m
     seen = {}
 
     def handler(connection):
-        connection.send(msgpack_numpy.packb({
-            "rtc": family == "pi05", "model_family": family, "action_horizon": horizon,
-            "inference_mode": "rtc",
-        }))
+        connection.send(
+            msgpack_numpy.packb(
+                {
+                    "rtc": family == "pi05",
+                    "model_family": family,
+                    "action_horizon": horizon,
+                    "inference_mode": "rtc",
+                }
+            )
+        )
         seen.update(msgpack_numpy.unpackb(connection.recv()))
         connection.send(msgpack_numpy.packb({"actions": np.ones((horizon, 17)), "server_timing": {"infer_ms": 12}}))
 
@@ -394,7 +429,7 @@ def test_robot_launch_reuses_web_camera_and_preserves_original_control_arguments
 @pytest.mark.parametrize("phase", ["running", "waiting_input", "before_handler"])
 def test_emergency_process_performs_d_json_and_real_ctrl_c_in_order(tmp_path, phase):
     process = ManagedProcess("robot", EventLog())
-    code = '''
+    code = """
 import signal, sys, time
 from types import SimpleNamespace
 import numpy as np
@@ -439,14 +474,14 @@ except EmergencyStopRequested:
         print('TEST_CTRL_C_CAUGHT_AFTER_SAVE', flush=True)
 finally:
     print('TEST_TEARDOWN_COMPLETE', flush=True)
-'''
+"""
     try:
         process.start([sys.executable, "-u", "-c", code, str(tmp_path), phase], {}, dict(os.environ))
         eventually(lambda: process.state in ("running", "awaiting_enable"))
         process.emergency_stop()
         process.emergency_stop()  # A double-click must not signal during JSON writing.
         process.stop()  # A concurrent normal stop must not interrupt the emergency protocol.
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="尚未准备完成"):
             process.enable()
         eventually(lambda: process.emergency["phase"] in ("complete", "failed") and not process.active)
         assert process.emergency["phase"] == "complete", process.snapshot()
@@ -457,7 +492,10 @@ finally:
         assert len(record["arm_joint_angles_rad"]) == 6
         assert len(record["hand_joint_angles_rad"]) == 11
         lines = [line["message"] for line in process.log.after(0)]
-        index = lambda text: next(i for i, line in enumerate(lines) if text in line)
+
+        def index(text):
+            return next(i for i, line in enumerate(lines) if text in line)
+
         assert index("TEST_HAND_DISABLED") < index("TEST_ARM_DISABLED") < index("TEST_ARM_SLOW_STOP")
         assert index("emergency_disarmed") < index("emergency_saved ") < index("emergency_ctrl_c")
         assert index("emergency_ctrl_c") < index("TEST_CTRL_C_CAUGHT_AFTER_SAVE") < index("TEST_TEARDOWN_COMPLETE")
@@ -473,11 +511,11 @@ def test_http_emergency_snapshot_download_and_reject_outside_directory(http_app,
     app, base = http_app
     app.settings.emergency_snapshot_dir.mkdir()
     path = app.settings.emergency_snapshot_dir / "saved.json"
-    path.write_text(json.dumps({"unit": "rad", "arm_joint_angles_rad": [0.] * 6, "hand_joint_angles_rad": [0.] * 11}))
+    path.write_text(json.dumps({"unit": "rad", "arm_joint_angles_rad": [0.0] * 6, "hand_joint_angles_rad": [0.0] * 11}))
     app.robot.emergency["snapshot"] = str(path)
     with urlopen(f"{base}/api/robot/emergency-snapshot") as response:
         assert json.load(response)["unit"] == "rad"
-        assert 'attachment; filename="saved.json"' == response.headers["Content-Disposition"]
+        assert response.headers["Content-Disposition"] == 'attachment; filename="saved.json"'
     outside = tmp_path / "outside.json"
     outside.write_text("{}")
     app.robot.emergency["snapshot"] = str(outside)

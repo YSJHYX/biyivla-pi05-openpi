@@ -11,7 +11,8 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 import numpy as np
