@@ -33,6 +33,8 @@ The repo has been tested with Ubuntu 22.04, we do not currently support other op
 
 ## Installation
 
+For this BiyiVLA fork, see the [Ubuntu project and environment installation manual（中文）](docs/ubuntu_installation_zh.md) for the pinned model environment, inference, Stage-1 training, and optional RM65 + SG100 client setup.
+
 When cloning this repo, make sure to update submodules:
 
 ```bash

@@ -1,6 +1,6 @@
-"""Execute BIYIVLA pi0.5 17D action chunks on RM65 + SG100 hardware.
+"""Execute pi05/g05 physical 17D action chunks on RM65 + SG100 hardware.
 
-The policy server stays in the OpenPI environment. This client runs in the
+The policy server stays in its OpenPI or TestVLA environment. This client runs in the
 AVP-SG100 environment and imports its already-validated hardware backends.
 It accepts either the standard or RTC server; RTC is detected from server
 metadata and uses asynchronous prefix alignment automatically.
@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from pathlib import Path
+import signal
 import sys
 import time
 from typing import Any
@@ -19,6 +20,10 @@ import numpy as np
 
 from scripts.biyi_real import runtime
 from scripts.biyi_real.checkpoint_hand_backend import CheckpointSG100Backend
+from scripts.biyi_real.emergency_stop import DEFAULT_SNAPSHOT_DIR
+from scripts.biyi_real.emergency_stop import EmergencyStopRequested
+from scripts.biyi_real.emergency_stop import finish_emergency_stop
+from scripts.biyi_real.emergency_stop import request_emergency_stop
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_AVP_ROOT = Path("/home/khan/AVP-SG100")
@@ -37,15 +42,26 @@ REAL_STARTUP_ARM_SPEED_PERCENT = 25
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Run BIYIVLA pi0.5 17D checkpoint actions on RM65 + SG100 "
+            "Run pi05/g05 17D checkpoint actions on RM65 + SG100 "
             "(arm joint radians; hand SG100 SDK-user radians)."
         )
     )
-    parser.add_argument("--prompt", required=True, help="Task instruction sent to pi0.5")
+    parser.add_argument("--prompt", required=True, help="Task instruction sent to the selected policy")
     parser.add_argument("--head-serial", required=True, help="D455 serial number")
     parser.add_argument("--wrist-serial", required=True, help="D405 serial number")
+    parser.add_argument(
+        "--camera-url",
+        default=None,
+        help="Optional local BiyiVLA dashboard URL; reuse its RGB capture instead of opening RealSense again",
+    )
     parser.add_argument("--server-host", default="127.0.0.1")
     parser.add_argument("--server-port", type=int, default=8000)
+    parser.add_argument(
+        "--emergency-snapshot-dir",
+        type=Path,
+        default=DEFAULT_SNAPSHOT_DIR,
+        help="Directory for D-disarm joint-angle JSON snapshots",
+    )
     parser.add_argument("--avp-root", type=Path, default=DEFAULT_AVP_ROOT)
     parser.add_argument("--arm-ip", default="192.168.1.18")
     parser.add_argument("--arm-port", type=int, default=8080)
@@ -107,8 +123,8 @@ def _load_runtime_dependencies() -> dict[str, Any]:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
-    if not 1 <= args.open_loop_horizon < runtime.ACTION_HORIZON:
-        raise ValueError(f"--open-loop-horizon must be in [1,{runtime.ACTION_HORIZON - 1}]")
+    if not 1 <= args.open_loop_horizon <= 511:
+        raise ValueError("--open-loop-horizon must be in [1,511]; server metadata sets the actual maximum")
     if args.max_control_steps < 0:
         raise ValueError("--max-control-steps must be >= 0")
     if not args.prompt.strip():
@@ -116,15 +132,22 @@ def _validate_args(args: argparse.Namespace) -> None:
 
 
 def validate_server_metadata(metadata: dict[str, Any]) -> bool:
+    family = metadata.get("model_family", "pi05")
+    if family not in ("pi05", "g05"):
+        raise ValueError(f"Unexpected model_family: {family!r}")
     action_horizon = metadata.get("action_horizon")
-    if action_horizon is not None and int(action_horizon) != runtime.ACTION_HORIZON:
+    if family == "pi05" and action_horizon is not None and int(action_horizon) != runtime.ACTION_HORIZON:
         raise ValueError(f"Server action_horizon must be 50, got {action_horizon}")
+    if family == "g05" and (action_horizon is None or not 2 <= int(action_horizon) <= 512):
+        raise ValueError(f"g05 Server action_horizon must be in [2,512], got {action_horizon}")
     physical_dim = metadata.get("physical_action_dim")
     if physical_dim is not None and int(physical_dim) != runtime.ACTION_DIM:
         raise ValueError(f"Server physical_action_dim must be 17, got {physical_dim}")
     contract = metadata.get("observation_contract")
     if contract is not None and contract != "BIYIVLA-PI05-OPENPI":
         raise ValueError(f"Unexpected observation contract: {contract!r}")
+    if family == "g05" and metadata.get("rtc"):
+        raise ValueError("g05 must not advertise pi05 prefix-guidance RTC")
     return bool(metadata.get("rtc", False))
 
 
@@ -145,6 +168,9 @@ def _make_observation(
     wrist_camera: Any,
     image_tools: Any,
     prompt: str,
+    resize_images: bool = True,
+    hand_driver: Any = None,
+    hand_state_source: str = "checkpoint_command_proxy",
 ) -> tuple[dict[str, Any], str]:
     now_ns = time.monotonic_ns()
     arm_feedback = arm_backend.joint_state()
@@ -156,6 +182,18 @@ def _make_observation(
 
     hand_source = "checkpoint_command_proxy"
     hand_q = np.asarray(hand_state_proxy, dtype=np.float64)
+    if hand_state_source == "sdk_mode7_feedback":
+        feedback = hand_driver.read_feedback() if hand_driver is not None else None
+        if feedback is None or not feedback.valid or tuple(feedback.joint_modes or ()) != (7,) * 11:
+            raise RuntimeError("g05 requires valid SG100 MODE7 measured SDK-user feedback")
+        if not 0 <= time.monotonic_ns() - int(feedback.received_monotonic_ns) <= 100_000_000:
+            raise RuntimeError("g05 SG100 measured feedback is stale")
+        hand_q = np.asarray(feedback.sdk_callback_positions_rad, dtype=np.float64)
+        if hand_q.shape != (11,) or not np.all(np.isfinite(hand_q)):
+            raise RuntimeError("g05 SG100 measured feedback is not finite 11D")
+        hand_source = "sdk_mode7_feedback"
+    elif hand_state_source != "checkpoint_command_proxy":
+        raise ValueError(f"Unsupported hand_state_source: {hand_state_source!r}")
 
     head = head_camera.latest_before(now_ns)
     wrist = wrist_camera.latest_before(now_ns)
@@ -168,8 +206,8 @@ def _make_observation(
         "images": {
             # Client-side resize is the same helper used by official OpenPI
             # examples and avoids sending two full 640x480 frames.
-            "head": image_tools.resize_with_pad(head.color_rgb, 224, 224),
-            "wrist": image_tools.resize_with_pad(wrist.color_rgb, 224, 224),
+            "head": image_tools.resize_with_pad(head.color_rgb, 224, 224) if resize_images else head.color_rgb.copy(),
+            "wrist": image_tools.resize_with_pad(wrist.color_rgb, 224, 224) if resize_images else wrist.color_rgb.copy(),
         },
         "prompt": prompt,
     }
@@ -195,6 +233,9 @@ def _run_control_loop(
     head_camera: Any,
     wrist_camera: Any,
     image_tools: Any,
+    resize_images: bool = True,
+    hand_driver: Any = None,
+    hand_state_source: str = "checkpoint_command_proxy",
 ) -> None:
     period_ns = round(1e9 / CONTROL_HZ)
     period_s = 1.0 / CONTROL_HZ
@@ -214,7 +255,7 @@ def _run_control_loop(
 
         inference_result = worker.poll()
         if inference_result is not None:
-            actions = runtime.result_actions(inference_result)
+            actions = runtime.result_actions(inference_result, chunk_buffer.action_horizon)
             latency.observe(inference_result.latency_s)
             actual_delay = chunk_buffer.install_response(
                 actions,
@@ -237,6 +278,9 @@ def _run_control_loop(
                 wrist_camera=wrist_camera,
                 image_tools=image_tools,
                 prompt=args.prompt,
+                resize_images=resize_images,
+                hand_driver=hand_driver,
+                hand_state_source=hand_state_source,
             )
             if rtc_enabled:
                 prefix = chunk_buffer.remaining
@@ -302,7 +346,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
     _validate_args(args)
     _bootstrap_import_paths(args.avp_root)
-    deps = _load_runtime_dependencies()
 
     worker: runtime.AsyncPolicyWorker | None = None
     head_camera = None
@@ -310,13 +353,25 @@ def main(argv: Sequence[str] | None = None) -> None:
     arm_backend = None
     hand_driver = None
     hand_backend = None
+    hand_state_proxy = None
+    previous_emergency_handler = signal.signal(signal.SIGUSR1, request_emergency_stop)
 
     try:
+        if args.camera_url:
+            print("[WEB-CONTROL] emergency_ready", flush=True)
+        deps = _load_runtime_dependencies()
         client_class = deps["WebsocketClientPolicy"]
         worker = runtime.AsyncPolicyWorker(lambda: client_class(args.server_host, args.server_port))
         worker.start()
         metadata = worker.wait_ready()
         rtc_enabled = validate_server_metadata(metadata)
+        action_horizon = int(metadata.get("action_horizon", runtime.ACTION_HORIZON))
+        if metadata.get("execution_horizon") is not None:
+            args.open_loop_horizon = int(metadata["execution_horizon"])
+        if not 1 <= args.open_loop_horizon < action_horizon:
+            raise ValueError(f"--open-loop-horizon must be in [1,{action_horizon - 1}] for this server")
+        resize_images = bool(metadata.get("resize_images", True))
+        hand_state_source = metadata.get("hand_state_source", "checkpoint_command_proxy")
         print(
             "[POLICY] connected",
             f"ws://{args.server_host}:{args.server_port}",
@@ -325,6 +380,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
 
         camera_class = deps["RealSenseCamera"]
+        if args.camera_url:
+            from functools import partial
+
+            from scripts.biyi_web.camera import RemoteCamera
+
+            camera_class = partial(RemoteCamera, base_url=args.camera_url)
         head_camera = camera_class(
             role="head",
             serial=args.head_serial,
@@ -419,6 +480,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             wrist_camera=wrist_camera,
             image_tools=deps["image_tools"],
             prompt=args.prompt,
+            resize_images=resize_images,
+            hand_driver=hand_driver,
+            hand_state_source=hand_state_source,
         )
         initial_request = worker.submit(initial_observation, request_tick=0)
         print(
@@ -426,11 +490,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"hand_state={hand_source}",
         )
         initial_result = worker.wait_result()
-        initial_actions = runtime.result_actions(initial_result)
+        initial_actions = runtime.result_actions(initial_result, action_horizon)
         if initial_result.request.request_id != initial_request.request_id:
             raise RuntimeError("Initial policy response ID mismatch")
 
-        chunk_buffer = runtime.ActionChunkBuffer()
+        chunk_buffer = runtime.ActionChunkBuffer(action_horizon)
         chunk_buffer.install_initial(initial_actions)
         latency = runtime.LatencyEstimator(CONTROL_HZ)
         latency.observe(initial_result.latency_s)
@@ -440,6 +504,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"actions={initial_actions.shape}",
         )
 
+        if args.camera_url:
+            print("[WEB-CONTROL] ready_to_enable", flush=True)
         input(
             "已完成相机、推理、初始位姿和 SG100 anchor。"
             "按 Enter 执行 AVP-SG100 的 A-enable, 开始 30 Hz 真机动作; Ctrl-C 停止:"
@@ -447,7 +513,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         # Same enable order as the AVP-SG100 A-key path.
         hand_backend.set_enabled(True)
         arm_backend.set_enabled(True)
-        print("[REAL] ARMED; pi0.5 now owns RM65 + SG100 command authority")
+        print(f"[REAL] ARMED; {metadata.get('model_family', 'pi05')} now owns RM65 + SG100 command authority")
 
         _run_control_loop(
             args=args,
@@ -461,10 +527,25 @@ def main(argv: Sequence[str] | None = None) -> None:
             head_camera=head_camera,
             wrist_camera=wrist_camera,
             image_tools=deps["image_tools"],
+            resize_images=resize_images,
+            hand_driver=hand_driver,
+            hand_state_source=hand_state_source,
         )
+    except EmergencyStopRequested:
+        try:
+            finish_emergency_stop(
+                arm_backend=arm_backend,
+                hand_backend=hand_backend,
+                hand_driver=hand_driver,
+                hand_command=hand_state_proxy,
+                directory=args.emergency_snapshot_dir,
+            )
+        except KeyboardInterrupt:
+            print("\n[REAL] Emergency handler finished; Ctrl-C received; stopping", flush=True)
     except KeyboardInterrupt:
         print("\n[REAL] Ctrl-C received; stopping")
     finally:
+        signal.signal(signal.SIGUSR1, signal.SIG_IGN)
         # Preserve AVP-SG100's shutdown order and methods exactly.
         if hand_driver is not None:
             try:
@@ -489,6 +570,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             head_camera.stop()
         if worker is not None:
             worker.close()
+        signal.signal(signal.SIGUSR1, previous_emergency_handler)
 
 
 if __name__ == "__main__":

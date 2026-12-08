@@ -13,6 +13,21 @@ from openpi.training import data_loader as _data_loader
 from scripts import train_pytorch
 from scripts.train_pytorch import _mean_loss_for_logging
 from scripts.train_pytorch import _should_save_checkpoint
+from scripts.biyi.preflight_pi05_stage1 import check_formal_recipe
+
+
+@pytest.mark.parametrize(
+    ("steps", "warmup", "expected"),
+    [(15256, 1525, False), (15256, 1526, True), (15256, 1000, False), (10000, 1000, True)],
+)
+def test_formal_warmup_matches_recipe(steps, warmup, expected):
+    config = _config.get_config("pi05_biyi_stage1")
+    config = dataclasses.replace(
+        config,
+        num_train_steps=steps,
+        lr_schedule=dataclasses.replace(config.lr_schedule, warmup_steps=warmup, decay_steps=steps),
+    )
+    assert check_formal_recipe(config) is expected
 
 
 class IndexDataset:
@@ -77,12 +92,16 @@ def test_stage1_asset_id_is_independent_of_repo(monkeypatch, tmp_path, repo_id):
     assert data.asset_id == "biyi_stage1"
 
 
-@pytest.mark.parametrize("num_train_steps", [10000, 10500])
-def test_checkpoint_steps_include_exact_final_step(num_train_steps):
-    saves = [step for step in range(num_train_steps + 1) if _should_save_checkpoint(step, num_train_steps, 1000)]
-    expected = list(range(1000, 10001, 1000))
-    if num_train_steps == 10500:
-        expected.append(10500)
+@pytest.mark.parametrize(
+    ("num_train_steps", "save_interval", "expected"),
+    [
+        (10000, 1000, list(range(1000, 10001, 1000))),
+        (10500, 1000, [*range(1000, 10001, 1000), 10500]),
+        (15256, 4000, [4000, 8000, 12000, 15256]),
+    ],
+)
+def test_checkpoint_steps_include_exact_final_step(num_train_steps, save_interval, expected):
+    saves = [step for step in range(num_train_steps + 1) if _should_save_checkpoint(step, num_train_steps, save_interval)]
     assert saves == expected
     assert 999 not in saves
     assert 9999 not in saves

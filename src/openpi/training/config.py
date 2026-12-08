@@ -940,7 +940,8 @@ _CONFIGS = [
             weight_decay=0.05,
             clip_gradient_norm=1.0,
         ),
-        save_interval=1000,
+        # The trainer also saves the exact final step (15256 for the 1031 recipe).
+        save_interval=4000,
         seed=42,
         pytorch_training_precision="bfloat16",
         wandb_enabled=True,

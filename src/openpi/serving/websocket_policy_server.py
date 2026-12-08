@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import http
 import logging
 import time
@@ -29,25 +30,39 @@ class WebsocketPolicyServer:
         self._host = host
         self._port = port
         self._metadata = metadata or {}
+        # Compilation and inference can take minutes on the first request.
+        # Keep them off the WebSocket loop, while retaining one shared model
+        # worker so concurrent connections cannot mutate policy state at once.
+        self._inference_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="policy-infer"
+        )
         logging.getLogger("websockets.server").setLevel(logging.INFO)
 
     def serve_forever(self) -> None:
         asyncio.run(self.run())
 
     async def run(self):
-        async with _server.serve(
-            self._handler,
-            self._host,
-            self._port,
-            compression=None,
-            max_size=None,
-            process_request=_health_check,
-        ) as server:
-            await server.serve_forever()
+        try:
+            async with _server.serve(
+                self._handler,
+                self._host,
+                self._port,
+                compression=None,
+                max_size=None,
+                process_request=_health_check,
+            ) as server:
+                await server.serve_forever()
+        finally:
+            self._inference_executor.shutdown(wait=True, cancel_futures=True)
+
+    def _new_session_policy(self) -> _base_policy.BasePolicy:
+        """Override for connection-local history; inference still shares one worker."""
+        return self._policy
 
     async def _handler(self, websocket: _server.ServerConnection):
         logger.info(f"Connection from {websocket.remote_address} opened")
         packer = msgpack_numpy.Packer()
+        policy = self._new_session_policy()
 
         await websocket.send(packer.pack(self._metadata))
 
@@ -58,7 +73,7 @@ class WebsocketPolicyServer:
                 obs = msgpack_numpy.unpackb(await websocket.recv())
 
                 infer_time = time.monotonic()
-                action = self._policy.infer(obs)
+                action = await asyncio.get_running_loop().run_in_executor(self._inference_executor, policy.infer, obs)
                 infer_time = time.monotonic() - infer_time
 
                 action["server_timing"] = {
