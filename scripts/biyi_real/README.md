@@ -18,10 +18,10 @@ D455 head RGB + D405 wrist RGB + state17
   sender + limiter      + allowlist/slew 路径
 ```
 
-客户端没有增加动作限幅、滤波、IK、retarget 或新的安全控制器。RM65 和 SG100
-的参数、启动位姿、anchor/enable 与退出顺序取自
-`AVP-SG100/sg100_teleop/sim/run_avp_arm_hand_sim.py` 当前真机路径。动作行由客户
-端以 30 Hz 提交；RM65 后端仍由自己的 100 Hz sender 插值/发送。
+除下文"手部保持"对 thumb_j2 / index_j2 的钳位外，客户端没有增加动作限幅、滤波、
+IK、retarget 或新的安全控制器。RM65 和 SG100 的参数、启动位姿、anchor/enable 与
+退出顺序取自 `AVP-SG100/sg100_teleop/sim/run_avp_arm_hand_sim.py` 当前真机路径。
+动作行由客户端以 30 Hz 提交；RM65 后端仍由自己的 100 Hz sender 插值/发送。
 
 不要同时启动 AVP teleop runner。两套进程不能同时拥有 RM65/SG100 command
 authority。
@@ -98,6 +98,24 @@ python -m scripts.biyi.infer_pi05_rtc \
 
 标准和 RTC 客户端均不以跨 chunk 的模型目标差值拒绝 SG100 命令；新绝对目标
 继续通过原有 `4 rad/s` 速度斜坡接近，不会触发 `PER_CYCLE_DELTA_EXCEEDED`。
+
+## 手部保持（thumb_j2 / index_j2）
+
+电机任务的示教只有一组合手预设值：`thumb_j2 = -30°`、`index_j2 = 84.59°`
+（`SDK_user_rad`），合手后保持不变直到松手；握力来自手指被电机挡住产生的位置
+误差。客户端对这两个维度做钳位（`scripts/biyi_real/hand_hold.py`）：
+
+- 策略把两指同时命令到预设值 ±20° 以内时，两指立即钳到预设值并进入保持。
+- 保持期间两指始终发送预设值；既不接近预设值、也不算张开的目标同样按保持处理。
+- 策略命令张开（`thumb_j2 <= -70°` 且 `index_j2 <= 40°`）时释放。从当前行起连续
+  5 行都是张开即视为松手：动作块里接下来的行就是张开时，第一行张开就释放；
+  块尾只剩几行或后面又合上时，按已执行的连续 5 个 tick 计数。因此短暂的张开
+  毛刺不会让手松开，而真正的松手不增加延迟。
+
+机械臂和其余 9 个手部关节不受影响。pi05 默认开启；预设值来自电机任务数据，
+用其他任务的 checkpoint 或需要对照时加 `--no-hand-hold`。释放所需行数可用
+`--hand-hold-release-ticks` 调整。进入和释放会打印 `[HAND-HOLD] engaged|released`，
+每秒的 `[CONTROL]` 行带 `hand_hold=`。g05 不应用该逻辑。
 
 ## state17 的 SG100 状态来源
 

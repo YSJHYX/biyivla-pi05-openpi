@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 
+from scripts.biyi_real import hand_hold
 from scripts.biyi_real import runtime
 from scripts.biyi_real.checkpoint_hand_backend import CheckpointSG100Backend
 from scripts.biyi_real.emergency_stop import DEFAULT_SNAPSHOT_DIR
@@ -79,6 +80,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Execute this many rows from each installed chunk before starting the next async request",
     )
     parser.add_argument(
+        "--hand-hold",
+        dest="hand_hold",
+        action="store_true",
+        help="(default for pi05) Snap thumb_j2/index_j2 to the demonstrated grasp preset and keep them until the policy "
+        "commands an open hand",
+    )
+    parser.add_argument(
+        "--no-hand-hold",
+        dest="hand_hold",
+        action="store_false",
+        help="Send the policy's hand targets unchanged",
+    )
+    parser.set_defaults(hand_hold=True)
+    parser.add_argument(
+        "--hand-hold-release-ticks",
+        type=int,
+        default=hand_hold.DEFAULT_RELEASE_TICKS,
+        help="Open-hand rows (in the plan or executed) needed before the hand hold releases",
+    )
+    parser.add_argument(
         "--max-control-steps",
         type=int,
         default=0,
@@ -126,6 +147,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--open-loop-horizon must be in [1,511]; server metadata sets the actual maximum")
     if args.max_control_steps < 0:
         raise ValueError("--max-control-steps must be >= 0")
+    if args.hand_hold_release_ticks < 1:
+        raise ValueError("--hand-hold-release-ticks must be >= 1")
     if not args.prompt.strip():
         raise ValueError("--prompt must not be empty")
 
@@ -237,6 +260,7 @@ def _run_control_loop(
     resize_images: bool = True,
     hand_driver: Any = None,
     hand_state_source: str = "checkpoint_command_proxy",
+    hold: hand_hold.HandHold | None = None,
 ) -> None:
     period_ns = round(1e9 / CONTROL_HZ)
     period_s = 1.0 / CONTROL_HZ
@@ -244,6 +268,7 @@ def _run_control_loop(
     completed_steps = 0
     last_hand_reason: str | None = None
     last_hold_count = 0
+    last_hold_engaged = False
 
     while args.max_control_steps == 0 or completed_steps < args.max_control_steps:
         _wait_until(next_tick_ns)
@@ -309,6 +334,13 @@ def _run_control_loop(
 
         action = chunk_buffer.next_action()
         arm_q, hand_q = runtime.split_action(action)
+        if hold is not None:
+            # Applied before submission, so the state proxy below reports what was sent.
+            planned = hold.leading_open_run(chunk_buffer.remaining[:, runtime.ARM_DIM :])
+            hand_q = hold.apply(hand_q, planned_open_run=planned)
+            if hold.engaged != last_hold_engaged:
+                last_hold_engaged = hold.engaged
+                print(f"[HAND-HOLD] {'engaged' if hold.engaged else 'released'} tick={completed_steps}")
 
         # Arm values are RM65 radians. Hand values remain in the checkpoint's
         # SG100 SDK-user-radian domain through the vendor API boundary.
@@ -340,6 +372,7 @@ def _run_control_loop(
                 f"hand_enabled={hand_backend.enabled}",
                 f"inflight={worker.inflight}",
                 f"holds={chunk_buffer.hold_count}",
+                f"hand_hold={hold.engaged if hold is not None else None}",
             )
 
 
@@ -373,6 +406,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             raise ValueError(f"--open-loop-horizon must be in [1,{action_horizon - 1}] for this server")
         resize_images = bool(metadata.get("resize_images", True))
         hand_state_source = metadata.get("hand_state_source", "checkpoint_command_proxy")
+        family = metadata.get("model_family", "pi05")
+        hold = None
+        if args.hand_hold:
+            # The presets are the motor task-1 ones; leave every other model family unchanged.
+            if family == "pi05":
+                hold = hand_hold.HandHold(hand_hold.HandHoldConfig(release_ticks=args.hand_hold_release_ticks))
+                print(f"[HAND-HOLD] enabled: {hold.config}")
+            else:
+                print(f"[HAND-HOLD] not applied: presets are from the pi05 motor task, got model_family={family!r}")
         print(
             "[POLICY] connected",
             f"ws://{args.server_host}:{args.server_port}",
@@ -531,6 +573,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             resize_images=resize_images,
             hand_driver=hand_driver,
             hand_state_source=hand_state_source,
+            hold=hold,
         )
     except EmergencyStopRequested:
         try:
