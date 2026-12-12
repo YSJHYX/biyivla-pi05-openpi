@@ -405,7 +405,11 @@ def test_single_inference_uses_real_websocket_contract_and_current_frames(app, m
         thread.join(timeout=3)
 
 
-def test_robot_launch_reuses_web_camera_and_preserves_original_control_arguments(app, monkeypatch):
+@pytest.mark.parametrize(("family", "selection", "effective"), [
+    ("pi05", {}, False), ("pi05", {"hand_hold": True}, True),
+    ("pi05", {"hand_hold": False}, False), ("g05", {"hand_hold": True}, False),
+])
+def test_robot_launch_reuses_web_camera_and_preserves_original_control_arguments(app, monkeypatch, family, selection, effective):
     app.cameras.start("head-number", "wrist-number")
     eventually(lambda: app.cameras.snapshot()["state"] == "running")
     app.model.state = "running"
@@ -416,7 +420,11 @@ def test_robot_launch_reuses_web_camera_and_preserves_original_control_arguments
         observed.update(command=command, config=config)
 
     monkeypatch.setattr(app.robot, "start", capture)
-    app.start_robot({"prompt": "move basket", "open_loop_horizon": 8, "max_control_steps": 90})
+    app.model.config["model_family"] = family
+    app.mutate("/api/robot/prepare", {"model_family": family, "prompt": "move basket", "open_loop_horizon": 8, "max_control_steps": 90, **selection})
+    assert observed["config"]["hand_hold"] is effective
+    assert ("--hand-hold" in observed["command"]) is effective
+    assert ("--no-hand-hold" in observed["command"]) is (not effective)
     command = observed["command"]
     assert command[command.index("-m") + 1] == "scripts.biyi_real.run_pi05_real"
     assert command[command.index("--camera-url") + 1] == f"http://127.0.0.1:{app.settings.port}"

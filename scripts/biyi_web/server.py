@@ -525,12 +525,17 @@ class ControlApp:
             if family == "g05" and self.model.config.get("mode") == "rtc":
                 horizon = 1
             max_steps = integer(payload.get("max_control_steps", 0), "最大执行 tick", 0, 10_000_000)
+            requested_hold = payload.get("hand_hold", False)
+            if not isinstance(requested_hold, bool):
+                raise ValueError("Grasp hold 必须为布尔值")
+            hand_hold = family == "pi05" and requested_hold
             serials = self.cameras.snapshot()["serials"]
             config = {
                 "prompt": prompt,
                 "arm_ip": arm_ip,
                 "arm_port": arm_port,
                 "hand_port": hand_port,
+                "hand_hold": hand_hold,
                 "open_loop_horizon": horizon,
                 "max_control_steps": max_steps,
                 "model_family": family,
@@ -561,6 +566,7 @@ class ControlApp:
                 arm_ip,
                 "--arm-port",
                 str(arm_port),
+                "--hand-hold" if hand_hold else "--no-hand-hold",
                 "--hand-port",
                 hand_port,
                 "--open-loop-horizon",

@@ -325,6 +325,9 @@ function render() {
   $("camera-message").textContent = cameras.error || (cameras.state === "starting" ? "正在打开两路 RealSense 相机…" : cameras.state === "running" && !fresh ? "相机图像已超时，请检查设备或日志。" : "相机图像由预览与推理共用。");
 
   for (const id of ["prompt", "arm-ip", "arm-port", "hand-port", "horizon", "max-steps"]) disable(id, robotActive);
+  disable("hand-hold", robotActive || pending.has("robot-prepare") || selectedFamily === "g05");
+  $("hold-status").textContent = selectedFamily === "g05" ? "G0.5 不应用 Grasp hold"
+    : robotActive ? `本次运行 Grasp hold：${robot.config?.hand_hold === true ? "开启" : robot.config?.hand_hold === false ? "关闭" : "未知"}` : "启动前可选择";
   disable("horizon", robotActive || (selectedFamily === "g05" && mode === "rtc"));
   const prepareReasons = [];
   if (!online) prepareReasons.push("请等待控制台恢复连接");
@@ -516,6 +519,7 @@ $("camera-start").addEventListener("click", () => mutate("camera-start", "/api/c
 $("camera-stop").addEventListener("click", () => mutate("camera-stop", "/api/cameras/stop", {}, "相机已断开"));
 $("robot-prepare").addEventListener("click", () => mutate("robot-prepare", "/api/robot/prepare", {
   prompt: $("prompt").value.trim(), arm_ip: $("arm-ip").value.trim(), arm_port: Number($("arm-port").value),
+  hand_hold: selectedFamily === "pi05" && $("hand-hold").checked,
   hand_port: $("hand-port").value.trim(), open_loop_horizon: Number($("horizon").value), max_control_steps: Number($("max-steps").value),
 }, "客户端已启动，将连接设备并进入初始位姿"));
 $("robot-enable").addEventListener("click", () => mutate("robot-enable", "/api/robot/enable", {}, "已触发真机使能"));

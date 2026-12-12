@@ -176,3 +176,18 @@ test("stop requests disable duplicate clicks and enable; both exit paths stay se
   ui.run('state.robot.state = "stopped"; state.robot.pid = null');
   assert.equal(ui.get("robot-stop").disabled, true);
 });
+
+for (const [family, checked, effective] of [
+  ["pi05", false, false], ["pi05", true, true], ["g05", true, false],
+]) {
+  test(`${family} Grasp hold checkbox ${checked} requests ${effective}`, () => {
+    assert.doesNotMatch(html.match(/<input[^>]+id="hand-hold"[^>]*>/)[0], /\bchecked\b/);
+    const ui = page(readyState(family), "correct grasp");
+    assert.equal(ui.get("hand-hold").disabled, family === "g05");
+    ui.get("hand-hold").checked = checked;
+    ui.run('mutate = (id, route, payload) => { $("hold-status").sent = {route, payload}; }');
+    ui.get("robot-prepare").listeners.click();
+    assert.equal(ui.get("hold-status").sent.route, "/api/robot/prepare");
+    assert.equal(ui.get("hold-status").sent.payload.hand_hold, effective);
+  });
+}
