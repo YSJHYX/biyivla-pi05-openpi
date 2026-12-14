@@ -134,6 +134,30 @@ SG100 的 MODE7 回调在当前 SDK 中仍保留物理映射验证状态，JSON 
 真机客户端运行期间禁止额外单次测试，避免与真机争用推理服务。
 真机的 RM65 状态来自反馈；SG100 按上表采用当前模型要求的状态来源，单位均为 rad。
 
+## 推理效果评估
+
+点击侧栏或页面顶部的“效果评估”，进入 **http://127.0.0.1:7860/evaluation**。
+按本次实际执行结果，为以下六项分别选择“是 / 否”；未完成或未执行的步骤选择“否”：
+
+1. 机械手是否切换为抓取形态。
+2. 机械手是否到达电机正上方。
+3. 机械手是否成功抓取电机。
+4. 机械手是否把电机抓到治具上方。
+5. 机械手是否成功把电机放入治具。
+6. 机械臂和机械手是否归位并恢复为初始姿态。
+
+全部选择后显示**步骤成功率 = 成功步骤数 / 6 × 100%**，例如四项成功为 66.67%。
+六项全部成功时，整次任务才记为成功。这是本次人工评估的步骤完成比例。
+模型、checkpoint、推理模式和备注可选填写；页面会填入最近加载的模型配置，请核对。
+
+点击“计算并保存 JSON”，后端重新计算结果并保存到本机
+`data/evaluations/evaluation_<UTC时间>_<唯一ID>.json`，每次评估独立保存，不覆盖旧文件。
+可通过 `--evaluation-dir /path/to/directory` 自定义目录；页面显示完整保存路径并提供下载。
+文件包含 `steps`（六项名称与布尔结果）、`success_count`、`total_steps`、
+`success_rate`（0–1）、`success_rate_percent`（0–100）、`task_success`、UTC 时间与评估信息。
+保存失败时显示错误并保留当前选择；清空选择后可开始下一次评估。
+未保存的选择在离开或刷新页面后会清空。使用该页面不需要加载模型或连接硬件。
+
 ## 相机共享
 
 后端是两台相机唯一的采集者，使用已有 `RealSenseCamera`，RGB profile 为
@@ -186,6 +210,12 @@ ssh -L 7860:127.0.0.1:7860 khan@<机器人电脑IP>
 ```
 
 ## 验证
+
+前端交互检查（需要 Node.js）：
+
+```bash
+node --test scripts/biyi_web/frontend_test.cjs scripts/biyi_web/evaluation_frontend_test.cjs
+```
 
 ```bash
 PYTHONPATH=src:packages/openpi-client/src PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \

@@ -17,6 +17,7 @@ import pytest
 
 from scripts.biyi_web.camera import CameraHub
 from scripts.biyi_web.camera import RemoteCamera
+from scripts.biyi_web.evaluation import STEPS as EVALUATION_STEPS
 from scripts.biyi_web.server import ControlApp
 from scripts.biyi_web.server import ControlServer
 from scripts.biyi_web.server import EventLog
@@ -80,6 +81,7 @@ def app(tmp_path):
         checkpoint_root=tmp_path / "checkpoints",
         policy_python=sys.executable,
         emergency_snapshot_dir=tmp_path / "emergency_stops",
+        evaluation_dir=tmp_path / "evaluations",
     )
     settings.checkpoint_root.mkdir()
     instance = ControlApp(settings, cameras=cameras)
@@ -200,7 +202,7 @@ def test_http_static_routes_and_control_origin(http_app):
     with urlopen(base) as response:
         assert "推理工作台" in response.read().decode()
         assert response.headers["X-Frame-Options"] == "DENY"
-    for resource in ("app.js", "style.css"):
+    for resource in ("app.js", "style.css", "evaluation", "evaluation.html", "evaluation.js", "evaluation.css"):
         with urlopen(f"{base}/{resource}") as response:
             assert response.status == 200
     for headers in (
@@ -222,6 +224,107 @@ def test_http_static_routes_and_control_origin(http_app):
     )
     with urlopen(request) as response:
         assert response.status == 202
+
+
+@pytest.mark.parametrize("success_count", [0, 4, 6])
+def test_evaluation_saves_calculated_results_and_downloads_without_hardware(http_app, success_count):
+    app, base = http_app
+    with urlopen(f"{base}/api/evaluations/config") as response:
+        config = json.load(response)
+    assert config["directory"] == str(app.settings.evaluation_dir)
+    assert [step["label"] for step in config["steps"]] == [label for _, label in EVALUATION_STEPS]
+    payload = {
+        "results": {key: index < success_count for index, (key, _) in enumerate(EVALUATION_STEPS)},
+        "model_family": "g05",
+        "checkpoint": "run/9747",
+        "mode": "rtc",
+        "notes": "电机放置测试",
+        "success_rate": 999,  # The server must derive scores from the six boolean choices.
+    }
+    request = Request(
+        f"{base}/api/evaluations",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "X-Control-Token": app.token},
+    )
+    with urlopen(request) as response:
+        saved = json.load(response)
+    record = saved["record"]
+    assert record["success_count"] == success_count
+    assert record["total_steps"] == 6
+    assert record["success_rate"] == success_count / 6
+    assert record["success_rate_percent"] == round(success_count / 6 * 100, 2)
+    assert record["task_success"] == (success_count == 6)
+    assert record["model_family"] == "g05"
+    assert record["checkpoint"] == "run/9747"
+    assert record["mode"] == "rtc"
+    assert record["notes"] == "电机放置测试"
+    assert record["steps"] == [
+        {"id": key, "label": label, "success": index < success_count}
+        for index, (key, label) in enumerate(EVALUATION_STEPS)
+    ]
+    path = Path(saved["path"])
+    assert path.parent == app.settings.evaluation_dir
+    assert json.loads(path.read_text()) == record
+    with urlopen(base + saved["download_url"]) as response:
+        assert path.name in response.headers["Content-Disposition"]
+        assert json.load(response) == record
+    with urlopen(request) as response:
+        second = json.load(response)
+    assert second["path"] != saved["path"]
+    assert len(list(path.parent.glob("*.json"))) == 2
+    assert app.model.process is None
+    assert app.robot.process is None
+    assert app.cameras.snapshot()["state"] == "stopped"
+
+
+@pytest.mark.parametrize("invalid", [None, {}, [], {"grasp_pose": True}, "yes", 1, "false"])
+def test_evaluation_rejects_missing_and_non_boolean_results(http_app, invalid):
+    app, base = http_app
+    results = dict.fromkeys((key for key, _ in EVALUATION_STEPS), False)
+    if isinstance(invalid, str | int):
+        results["grasp_pose"] = invalid
+    else:
+        results = invalid
+    request = Request(
+        f"{base}/api/evaluations",
+        data=json.dumps({"results": results}).encode(),
+        headers={"Content-Type": "application/json", "X-Control-Token": app.token},
+    )
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+    assert error.value.code == 400
+    assert not app.settings.evaluation_dir.exists()
+
+
+def test_evaluation_requires_control_token_and_reports_write_failure(http_app):
+    app, base = http_app
+    payload = {"results": dict.fromkeys((key for key, _ in EVALUATION_STEPS), True)}
+    request = Request(
+        f"{base}/api/evaluations", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
+    )
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+    assert error.value.code == 403
+    app.settings.evaluation_dir.write_text("Not a directory")
+    request.add_header("X-Control-Token", app.token)
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+    assert error.value.code == 400
+    assert "error" in json.load(error.value)
+
+
+def test_evaluation_download_rejects_path_escape_and_external_symlink(http_app, tmp_path):
+    app, base = http_app
+    root = app.settings.evaluation_dir
+    root.mkdir()
+    outside = tmp_path / "private.json"
+    outside.write_text('{"private": true}')
+    filename = "evaluation_20261212T120000000000Z_0123456789abcdef.json"
+    (root / filename).symlink_to(outside)
+    for path in (f"/api/evaluations/{filename}", "/api/evaluations/../private.json", "/api/evaluations/missing.json"):
+        with pytest.raises(HTTPError) as error:
+            urlopen(base + path)
+        assert error.value.code == 400
 
 
 def test_process_waits_for_enable_and_stops_through_sigint():

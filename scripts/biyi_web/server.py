@@ -35,6 +35,9 @@ import numpy as np
 from scripts.biyi_real.emergency_stop import DEFAULT_SNAPSHOT_DIR
 from scripts.biyi_web import model_catalog
 from scripts.biyi_web.camera import CameraHub
+from scripts.biyi_web.evaluation import STEPS as EVALUATION_STEPS
+from scripts.biyi_web.evaluation import evaluation_file
+from scripts.biyi_web.evaluation import save_evaluation
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATIC_ROOT = Path(__file__).with_name("static")
@@ -55,6 +58,7 @@ class Settings:
     g05_root: Path = REPO_ROOT.parent / "TestVLA"
     g05_checkpoint_root: Path | None = None
     g05_python: str | None = None
+    evaluation_dir: Path = REPO_ROOT / "data" / "evaluations"
 
 
 def discover_checkpoints(root: Path, model_family: str = "pi05") -> list[dict]:
@@ -661,6 +665,12 @@ class ControlApp:
         with self.mutation_lock:
             if self.closing.is_set():
                 raise ValueError("控制台正在退出")
+            if route == "/api/evaluations":
+                saved = save_evaluation(self.settings.evaluation_dir, payload)
+                self.log(
+                    "evaluation", f"评估已保存：{saved['path']}；步骤成功率 {saved['record']['success_rate_percent']}%"
+                )
+                return saved
             if route == "/api/model/start":
                 self.start_model(payload)
             elif route == "/api/model/stop":
@@ -783,6 +793,22 @@ class RequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/logs":
                 cursor = int(parse_qs(parsed.query).get("after", ["0"])[0])
                 self._json({"logs": app.log.after(cursor)})
+            elif path == "/api/evaluations/config":
+                config = app.model.snapshot()["config"]
+                self._json(
+                    {
+                        "steps": [{"id": key, "label": label} for key, label in EVALUATION_STEPS],
+                        "directory": str(app.settings.evaluation_dir.resolve()),
+                        "context": {key: config.get(key, "") for key in ("model_family", "checkpoint", "mode")},
+                    }
+                )
+            elif path.startswith("/api/evaluations/"):
+                saved = evaluation_file(app.settings.evaluation_dir, path.removeprefix("/api/evaluations/"))
+                self._send(
+                    saved.read_bytes(),
+                    "application/json; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{saved.name}"'},
+                )
             elif path == "/api/robot/emergency-snapshot":
                 saved = app.robot.snapshot()["emergency"].get("snapshot")
                 if not saved:
@@ -816,8 +842,17 @@ class RequestHandler(BaseHTTPRequestHandler):
                 )
             elif path in ("/stream/head.mjpg", "/stream/wrist.mjpg"):
                 self._stream(path.split("/")[-1].split(".")[0])
-            elif path in ("/", "/index.html", "/app.js", "/style.css"):
-                name = "index.html" if path == "/" else path[1:]
+            elif path in (
+                "/",
+                "/index.html",
+                "/app.js",
+                "/style.css",
+                "/evaluation",
+                "/evaluation.html",
+                "/evaluation.js",
+                "/evaluation.css",
+            ):
+                name = {"/": "index.html", "/evaluation": "evaluation.html"}.get(path, path[1:])
                 content_type = {"html": "text/html", "js": "text/javascript", "css": "text/css"}[
                     name.rsplit(".", 1)[-1]
                 ]
@@ -887,6 +922,7 @@ def main() -> None:
     parser.add_argument("--robot-python", default=sys.executable)
     parser.add_argument("--avp-root", type=Path, default=Settings.avp_root)
     parser.add_argument("--emergency-snapshot-dir", type=Path, default=DEFAULT_SNAPSHOT_DIR)
+    parser.add_argument("--evaluation-dir", type=Path, default=Settings.evaluation_dir)
     parser.add_argument("--g05-root", type=Path, default=REPO_ROOT.parent / "TestVLA")
     parser.add_argument("--g05-checkpoint-root", type=Path, default=None)
     parser.add_argument("--g05-python", default=os.environ.get("G05_PYTHON"))

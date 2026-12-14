@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0c1119">
+  <title>BiyiVLA · 效果评估</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/evaluation.css">
+  <script src="/evaluation.js" defer></script>
+</head>
+<body>
+  <svg class="icon-defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-checklist" viewBox="0 0 24 24"><path d="m3 6 2 2 4-4m3 2h9M3 13l2 2 4-4m3 2h9M3 20l2 2 4-4m3 2h9"/></symbol>
+  </defs></svg>
+  <aside class="sidebar">
+    <a href="/" class="brand" aria-label="BiyiVLA 首页"><span class="brand-mark">b<span>·</span></span><span>BiyiVLA<small>ROBOTICS LAB</small></span></a>
+    <div class="workspace-label">WORKSPACE</div>
+    <nav aria-label="工作台导航">
+      <a href="/" class="nav-link" title="推理工作台" aria-label="推理工作台"><svg><use href="#i-grid"/></svg>推理工作台</a>
+      <a href="/evaluation" class="nav-link active" title="效果评估" aria-label="效果评估" aria-current="page"><svg><use href="#i-checklist"/></svg>效果评估</a>
+    </nav>
+    <div class="sidebar-bottom"><strong>人工评估</strong><span>电机抓取与放置任务</span></div>
+  </aside>
+  <div class="app-shell">
+    <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> <strong>效果评估</strong></div><a class="text-button" href="/">← 返回推理工作台</a></header>
+    <main class="evaluation-main">
+      <div class="page-heading"><div><div class="eyebrow">MODEL EVALUATION</div><h1>推理效果评估</h1><p>按实际执行结果逐项选择，保存本次电机抓取任务的评估记录。</p></div><span class="tag outline">6 个评估步骤</span></div>
+      <div id="evaluation-error" class="banner" role="alert" hidden></div>
+      <noscript><p class="banner">请启用 JavaScript 以填写和保存评估。</p></noscript>
+      <form id="evaluation-form" class="evaluation-grid">
+        <div class="evaluation-fields">
+          <section class="panel">
+            <div class="panel-heading"><div><h2>评估信息</h2><p>可选填写，便于对照模型和 checkpoint。</p></div></div>
+            <div class="evaluation-meta">
+              <div class="field-row">
+                <div class="field"><label for="evaluation-model">模型</label><select id="evaluation-model" name="model_family"><option value="">未标注</option><option value="pi05">π0.5 · pi05</option><option value="g05">G0.5 · g05</option></select></div>
+                <div class="field"><label for="evaluation-mode">推理模式</label><select id="evaluation-mode" name="mode"><option value="">未标注</option><option value="standard">标准推理</option><option value="rtc">RTC 推理</option></select></div>
+              </div>
+              <div class="field"><label for="evaluation-checkpoint">Checkpoint</label><input id="evaluation-checkpoint" name="checkpoint" maxlength="2000" placeholder="例如：run/step-9747" autocomplete="off"></div>
+              <p id="evaluation-context" class="help">正在读取控制台配置…</p>
+            </div>
+          </section>
+          <section class="panel">
+            <div class="panel-heading"><div><h2><svg><use href="#i-checklist"/></svg>任务完成情况</h2><p>每项均需选择；未完成或未执行的步骤选择“否”。</p></div><span id="evaluation-progress" class="tag outline">0 / 6 已选</span></div>
+            <div id="evaluation-steps" class="evaluation-steps" aria-busy="true"><p class="help">正在加载评估项…</p></div>
+            <div class="evaluation-notes field"><label for="evaluation-notes">评估备注 <span>可选</span></label><textarea id="evaluation-notes" name="notes" rows="3" maxlength="4000" placeholder="记录失败原因、场景差异或本次试验编号"></textarea></div>
+          </section>
+        </div>
+        <aside class="evaluation-summary">
+          <section class="panel">
+            <div class="panel-heading"><div><h2>本次评估结果</h2><p>完成六项选择后即可保存。</p></div></div>
+            <div class="evaluation-score" aria-live="polite" aria-atomic="true">
+              <span class="metric-label">步骤成功率</span><strong id="evaluation-rate">—</strong>
+              <span id="evaluation-count" class="subtle">等待完成全部选择</span>
+              <progress id="evaluation-bar" max="6" value="0" aria-label="成功步骤数"></progress>
+              <p class="help">计算方式：成功步骤数 ÷ 6 × 100%。</p>
+              <div class="evaluation-task"><span>整次任务</span><strong id="evaluation-task">待评估</strong></div>
+              <p class="help">六项全部为“是”时，整次任务记为成功。</p>
+            </div>
+            <div class="evaluation-save">
+              <button id="evaluation-save" type="submit" class="button primary full-width" disabled>计算并保存 JSON</button>
+              <button id="evaluation-reset" type="button" class="button secondary full-width">清空本次选择</button>
+              <p id="evaluation-save-status" class="help" role="status" aria-live="polite">请先为全部六项选择是或否。</p>
+              <p class="help">本机保存目录：</p><code id="evaluation-directory" class="evaluation-path">正在读取…</code>
+            </div>
+          </section>
+          <section id="evaluation-saved" class="panel evaluation-saved" hidden aria-label="最近保存的评估">
+            <div class="panel-heading"><div><h2>JSON 已保存</h2><p id="evaluation-saved-summary"></p></div></div>
+            <div class="evaluation-save"><code id="evaluation-saved-path" class="evaluation-path"></code><a id="evaluation-download" class="button secondary full-width" download>下载已保存的 JSON</a><p class="help">此文件对应保存时的选择；修改后请重新保存。</p></div>
+          </section>
+        </aside>
+      </form>
+      <footer class="footer"><span>BiyiVLA<i></i>人工评估记录</span><span>每次保存生成独立 JSON 文件</span></footer>
+    </main>
+  </div>
+</body>
+</html>
