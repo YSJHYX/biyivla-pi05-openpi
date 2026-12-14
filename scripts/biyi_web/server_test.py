@@ -668,3 +668,32 @@ def test_handoff_closes_web_ingress_and_quarantines_without_release_evidence(app
             app.mutate("/api/" + path, {})
     eventually(lambda: app.handoff == "recovery_required")
     assert events == ["stop_robot", "release_cameras", "stop_model"]
+
+
+def test_evaluation_during_handoff_preserves_station_owner(http_app, tmp_path, monkeypatch):
+    authority = pytest.importorskip("sg100_teleop.control.station_authority")
+    station = tmp_path / "synthetic-station"
+    station.mkdir()
+    (station / "lock").touch()
+    record = station / "state.json"
+    record.write_text(json.dumps({"boot": authority.BOOT, "state": "idle"}))
+    monkeypatch.setattr(authority, "STATION", station)
+    monkeypatch.setattr(authority, "_active", None)
+    owner = authority.require_motion("avp")
+    app, base = http_app
+    try:
+        before = record.read_bytes()
+        app.handoff = "recovery_required"
+        request = Request(
+            base + "/api/evaluations",
+            data=json.dumps({"results": dict.fromkeys(dict(EVALUATION_STEPS), True)}).encode(),
+            headers={"Content-Type": "application/json", "X-Control-Token": app.token},
+        )
+        with urlopen(request) as response:
+            assert json.load(response)["record"]["task_success"]
+        assert app.handoff == "recovery_required" and record.read_bytes() == before
+        owner.check()
+        with pytest.raises(BlockingIOError):
+            authority.StationLease(station, "inference")
+    finally:
+        owner.close()
