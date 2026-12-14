@@ -348,10 +348,14 @@ function render() {
   const robotStopping = ["stopping", "emergency_stopping"].includes(robot.state);
   const stopPending = pending.has("robot-stop") || pending.has("robot-emergency-stop");
   disable("robot-enable", robot.state !== "awaiting_enable" || !modelReady || !fresh || stopPending);
+  const handingOff = state.handoff && state.handoff !== "idle";
+  disable("robot-handoff", handingOff || !["running", "awaiting_enable"].includes(robot.state));
+  $("handoff-status").textContent = handingOff ? "交权已锁定，待核实设备释放及停稳" : "";
+  if (handingOff) for (const id of ["model-start", "camera-start", "robot-prepare", "robot-enable"]) disable(id, true);
   disable("robot-stop", !robotActive || robotStopping || stopPending);
   disable("robot-emergency-stop", !robotActive || robotStopping || stopPending);
   $("robot-stop").lastChild.textContent = robot.state === "stopping" || pending.has("robot-stop") ? " 正在停止…" : " 停止执行";
-  disable("infer-once", !modelReady || !fresh || robotActive || inferenceBusy || !hasPrompt);
+  disable("infer-once", handingOff || !modelReady || !fresh || robotActive || inferenceBusy || !hasPrompt);
   disable("state17", robotActive || inferenceBusy);
 
   const descriptions = {
@@ -523,6 +527,10 @@ $("robot-prepare").addEventListener("click", () => mutate("robot-prepare", "/api
   hand_port: $("hand-port").value.trim(), open_loop_horizon: Number($("horizon").value), max_control_steps: Number($("max-steps").value),
 }, "客户端已启动，将连接设备并进入初始位姿"));
 $("robot-enable").addEventListener("click", () => mutate("robot-enable", "/api/robot/enable", {}, "已触发真机使能"));
+$("robot-handoff").addEventListener("click", () => {
+  if (window.confirm("停止发送并关闭推理入口？真机交接需要独立的停稳和释放验据。"))
+    mutate("robot-handoff", "/api/robot/handoff", {}, "交权已开始");
+});
 $("robot-stop").addEventListener("click", () => mutate("robot-stop", "/api/robot/stop", {}, "已发送 Ctrl-C，正在退出真机客户端"));
 $("robot-emergency-stop").addEventListener("click", () => mutate("robot-emergency-stop", "/api/robot/emergency-stop", {}, "紧急停止已触发：D 禁用 → 保存 JSON → Ctrl-C"));
 $("infer-once").addEventListener("click", () => {

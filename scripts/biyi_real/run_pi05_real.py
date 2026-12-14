@@ -381,6 +381,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     _validate_args(args)
     _bootstrap_import_paths(args.avp_root)
 
+    authority = None
+    chunk_buffer = None
     worker: runtime.AsyncPolicyWorker | None = None
     head_camera = None
     wrist_camera = None
@@ -394,6 +396,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.camera_url:
             print("[WEB-CONTROL] emergency_ready", flush=True)
         deps = _load_runtime_dependencies()
+        from sg100_teleop.control.station_authority import require_motion
+        authority = require_motion("inference")
         client_class = deps["WebsocketClientPolicy"]
         worker = runtime.AsyncPolicyWorker(lambda: client_class(args.server_host, args.server_port))
         worker.start()
@@ -590,6 +594,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         print("\n[REAL] Ctrl-C received; stopping")
     finally:
         signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+        if chunk_buffer is not None:
+            chunk_buffer.discard()
+        # Cleanup must still run if persistent authority storage has failed.
+        try:
+            if authority is not None:
+                authority.begin_release()
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            print(f"[STATION] recovery required: {exc}", flush=True)
         # Preserve AVP-SG100's shutdown order and methods exactly.
         if hand_driver is not None:
             try:

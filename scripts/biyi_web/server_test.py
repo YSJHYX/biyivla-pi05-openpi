@@ -654,3 +654,17 @@ def test_normal_and_emergency_stop_routes_are_separate(app, monkeypatch):
     assert app.mutate("/api/robot/emergency-stop", {}) == {"ok": True}
     assert observed == ["ctrl_c", "emergency"]
     monkeypatch.undo()
+
+
+def test_handoff_closes_web_ingress_and_quarantines_without_release_evidence(app, monkeypatch):
+    events = []
+    app.robot.state = "running"
+    monkeypatch.setattr(app.robot, "stop", lambda **kwargs: events.append("stop_robot"))
+    monkeypatch.setattr(app.cameras, "stop", lambda: events.append("release_cameras"))
+    monkeypatch.setattr(app.model, "stop", lambda **kwargs: events.append("stop_model"))
+    app.mutate("/api/robot/handoff", {})
+    for path in ("model/start", "cameras/start", "robot/prepare", "robot/enable", "inference"):
+        with pytest.raises(ValueError, match="交权"):
+            app.mutate("/api/" + path, {})
+    eventually(lambda: app.handoff == "recovery_required")
+    assert events == ["stop_robot", "release_cameras", "stop_model"]

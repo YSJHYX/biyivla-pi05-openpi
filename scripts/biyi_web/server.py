@@ -338,6 +338,7 @@ class ControlApp:
         self.model = ManagedProcess("model", self.log)
         self.robot = ManagedProcess("robot", self.log)
         self.cameras = cameras or CameraHub(settings.avp_root, self.log)
+        self.handoff = "idle"
         self.mutation_lock = threading.RLock()
         self.inference_lock = threading.Lock()
         self.inference: dict = {"state": "idle", "result": None, "error": None}
@@ -364,6 +365,7 @@ class ControlApp:
             "model": self.model.snapshot(),
             "robot": self.robot.snapshot(),
             "cameras": self.cameras.snapshot(),
+            "handoff": self.handoff,
             "inference": inference,
             "settings": {
                 "checkpoint_root": str(self.settings.checkpoint_root.resolve()),
@@ -661,6 +663,17 @@ class ControlApp:
                 self.inference = {"state": "error", "result": None, "error": str(exc)}
             self.log("inference", f"单次推理失败：{exc}")
 
+    def _drain_for_handoff(self):
+        try:
+            self.robot.stop(wait=True)
+            if self.robot.active:
+                raise RuntimeError("真机客户端仍在运行")
+            self.cameras.stop()
+            self.model.stop(wait=True)
+        finally:
+            self.handoff = "recovery_required"
+            self.log("system", "交权入口已锁定；缺少真机停稳和设备释放的独立验据")
+
     def mutate(self, route: str, payload: dict) -> dict:
         with self.mutation_lock:
             if self.closing.is_set():
@@ -671,7 +684,16 @@ class ControlApp:
                     "evaluation", f"评估已保存：{saved['path']}；步骤成功率 {saved['record']['success_rate_percent']}%"
                 )
                 return saved
-            if route == "/api/model/start":
+            if self.handoff != "idle" and route in {
+                    "/api/model/start", "/api/cameras/start", "/api/robot/prepare",
+                    "/api/robot/enable", "/api/inference"}:
+                raise ValueError("交权期间禁止重新启动或使能")
+            if route == "/api/robot/handoff":
+                if self.handoff != "idle" or self.robot.state not in ("running", "awaiting_enable"):
+                    raise ValueError("当前状态无法交权")
+                self.handoff = "draining"
+                threading.Thread(target=self._drain_for_handoff, daemon=True).start()
+            elif route == "/api/model/start":
                 self.start_model(payload)
             elif route == "/api/model/stop":
                 self._check_model_choice(payload)

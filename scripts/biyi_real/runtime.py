@@ -92,6 +92,10 @@ class ActionChunkBuffer:
             raise RuntimeError("No action chunk is installed")
         return self._chunk[self._cursor :].copy()
 
+    def discard(self) -> None:
+        self._chunk = None
+        self._cursor = 0
+
     def request_due(self, open_loop_horizon: int) -> bool:
         """Return whether another request must start before this chunk drains."""
 
