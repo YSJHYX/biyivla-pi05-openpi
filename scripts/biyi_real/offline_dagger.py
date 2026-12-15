@@ -17,6 +17,7 @@ writer. The manifest marks no episode training-ready.
 
 import json
 from pathlib import Path
+import time
 
 import numpy as np
 
@@ -24,11 +25,15 @@ ARM_COMMAND_MAX_AGE_NS = 100_000_000  # RAW max_arm_command_age_ns
 
 
 class OfflineDagger:
-    def __init__(self, session, feedback_provider, directory, *, live=False, sdk_user_range_rad=None):
+    def __init__(self, session, feedback_provider, directory, *, live=False, sdk_user_range_rad=None,
+                 language_instruction="", dataset_hz=None):
         self.session = session
         self.feedback_provider = feedback_provider
         self.directory = Path(directory)
         self.live = bool(live)
+        # Kept in the manifest: the task and the rate the control loop ran at, for the RAW episode.
+        self.language_instruction = str(language_instruction)
+        self.dataset_hz = None if dataset_hz is None else float(dataset_hz)
         if self.live and sdk_user_range_rad is None:
             raise ValueError("a live recorder needs the hand backend's SDK-user range")
         self.sdk_low_rad = self.sdk_high_rad = None
@@ -159,6 +164,9 @@ class OfflineDagger:
                             "arm_effective_source": (
                                 "arm_commands.jsonl" if arm_events is not None else "publish_proxy"
                             ),
+                            "language_instruction": self.language_instruction,
+                            "dataset_hz": self.dataset_hz,
+                            "started_wall_ns": time.time_ns(),
                         }
                     )
                 )
@@ -176,9 +184,13 @@ class OfflineDagger:
                 actual_arm=arm.copy(),
                 expert_mask=mask,
                 camera_stamp=[frame.host_receive_monotonic_ns for frame in frames],
+                camera_frame_number=[int(frame.frame_number) for frame in frames],
+                camera_device_ms=[float(frame.device_timestamp_ms) for frame in frames],
                 camera_frame=index,
                 action_stamp=getattr(result, "sent_monotonic_ns", None),
                 arm_publish_stamp=arm_publish_stamp,
+                # When the measured arm state the policy was shown had arrived.
+                arm_state_stamp=observation.get("_offline_arm_state_stamp"),
             )
             self.file.write(json.dumps(row, default=lambda a: a.tolist()) + "\n")
             self.file.flush()

@@ -269,6 +269,8 @@ def _make_observation(
     }
     if include_offline_frames:
         observation["_offline_camera_frames"] = (head, wrist)
+        # When the measured arm state the policy is shown had arrived; the DAgger recorder keeps it.
+        observation["_offline_arm_state_stamp"] = getattr(arm_feedback, "received_monotonic_ns", None)
     return observation, hand_source
 
 

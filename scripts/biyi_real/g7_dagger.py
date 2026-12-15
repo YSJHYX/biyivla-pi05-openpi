@@ -13,6 +13,11 @@ Boundaries, as in the offline rehearsal of this path:
 * the hand state is the command the backend acknowledged, not measured feedback;
 * the console reaches the runner over a private Unix socket with the rehearsal's
   token, ownership and sequence rules.
+
+Once a takeover has finished and the last arm send report is in, the recording is also
+written as a RAW v4 episode (``scripts/biyi_real/dagger_raw.py``) under ``<raw>/raw/``, the
+batch the data-engineering UI takes. That runs in a background thread: the policy keeps
+running meanwhile. A takeover that did not finish is not archived.
 """
 
 from __future__ import annotations
@@ -90,17 +95,21 @@ class LiveDaggerRunner(Runner):
 
     live = True
 
-    def __init__(self, raw, *, source, controller, home_arm, hand_sdk_user, sdk_user_range_rad, mode="5"):
+    def __init__(self, raw, *, source, controller, home_arm, hand_sdk_user, sdk_user_range_rad, mode="5",
+                 language_instruction="", dataset_hz=None):
         super().__init__(raw, start_thread=False, source=source, controller=controller, home=home_arm)
         hand = HAND_MAP.actual_to_canonical(np.asarray(hand_sdk_user, dtype=np.float64))
         self.feedback = Feedback(0, np.r_[self.home, hand], hand.copy(), MODE_KEYS[mode], True, True)
         self.sdk_user_range_rad = sdk_user_range_rad
+        self.language_instruction, self.dataset_hz = str(language_instruction), dataset_hz
         self.hook = None
         self.loop_lock = False
         self.at_home = False
         self.refused = None
         self.socket = None
         self.closed = False
+        self.raw_episode, self.raw_error = None, None  # the archived RAW v4 episode, once written
+        self.archiving, self.archive_thread = False, None
 
     def glove_status(self):
         # A status request may arrive before the glove has produced anything; it must never fail.
@@ -119,6 +128,8 @@ class LiveDaggerRunner(Runner):
             protocol=PROTOCOL, simulation=False, live_ready=True, at_home=self.at_home, glove=glove,
             hand_closure=float(self.feedback.effective_hand[INDEX_J2] / PINCH_J2_TRAVEL_RAD),
             refused=self.refused,
+            raw_episode=None if self.raw_episode is None else str(self.raw_episode),
+            raw_error=self.raw_error,
         )
         result["can_start"] &= glove["fresh"] and self.cycles >= 3
         return result
@@ -130,17 +141,48 @@ class LiveDaggerRunner(Runner):
                 try:
                     # Readiness and session activation occur under the same lock.
                     self.hook = OfflineDagger(self.session, lambda now: self.feedback, self.episode, live=True,
-                                              sdk_user_range_rad=self.sdk_user_range_rad)
+                                              sdk_user_range_rad=self.sdk_user_range_rad,
+                                              language_instruction=self.language_instruction,
+                                              dataset_hz=self.dataset_hz)
                     self.refused = None
+                    self.raw_episode, self.raw_error = None, None
+                    self.archiving, self.archive_thread = False, None
                 except Exception:
                     # Nothing was sent or recorded: the policy keeps its run, only the takeover is refused.
                     self.hook, self.session, self.owner, self.sequence = None, None, None, 0
                     raise
             return result
 
+    def _archive(self):
+        """Write the finished takeover as a RAW v4 episode once nothing will be appended to it."""
+        hook = self.hook
+        if (self.archiving or hook is None or self.session is None or self.session.phase != "finished"
+                or not hook.closed or hook.arm_file is not None):
+            return
+        self.archiving = True
+        directory, raw_root = hook.directory, self.raw / "raw"
+
+        def write():
+            from scripts.biyi_real.dagger_raw import write_raw_episode
+
+            try:
+                self.raw_episode = write_raw_episode(directory, raw_root)
+                print(f"[G7-DAGGER] RAW episode {self.raw_episode}", flush=True)
+            except Exception as exc:  # the policy keeps its run; the console reads why
+                self.raw_error = f"{type(exc).__name__}: {exc}"
+                print(f"[G7-DAGGER] RAW episode not written: {self.raw_error}", flush=True)
+
+        # The policy keeps running: the copy and the compressed write stay off the control thread.
+        self.archive_thread = threading.Thread(target=write, name="g7-dagger-raw", daemon=True)
+        self.archive_thread.start()
+
     def close_recording(self):
         if getattr(self, "hook", None) is not None:
             self.hook.close()
+            # Nothing drains the last send report any more; an unfinished takeover is left as recorded.
+            self._archive()
+            if self.archive_thread is not None:  # a run that ends mid-write still gets its episode
+                self.archive_thread.join(timeout=300.0)
         super().close_recording()
 
     def _ingest_glove(self, now):
@@ -225,6 +267,7 @@ class LiveDaggerRunner(Runner):
     def record_arm_events(self, events):
         if getattr(self, "hook", None) is not None:
             self.hook.record_arm_events(events)
+            self._archive()  # once the last recorded tick has its send report
 
     def console_stop(self, exc):
         """Whether ``exc`` ended the control loop because the console stopped or emergency-stopped it."""
@@ -285,16 +328,19 @@ class DaggerSocket:
 
 def start(args, *, hand_backend, hand_sdk_user, home_arm):
     """Open the glove, then the console socket. Any failure here happens before the robot is enabled."""
+    from scripts.biyi_real.run_pi05_real import CONTROL_HZ
+
     source, controller = build_glove(args)
     source.start()
     try:
         runner = LiveDaggerRunner(args.dagger_raw, source=source, controller=controller, home_arm=home_arm,
                                   hand_sdk_user=hand_sdk_user, sdk_user_range_rad=hand_backend.sdk_user_range_rad,
-                                  mode=args.dagger_mode)
+                                  mode=args.dagger_mode, language_instruction=args.prompt, dataset_hz=CONTROL_HZ)
         runner.socket = DaggerSocket(runner, args.dagger_socket)
     except BaseException:
         source.close()
         raise
     print(f"[G7-DAGGER] glove on {args.glove_port}; console socket {args.dagger_socket}; "
-          f"mode {args.dagger_mode}; episodes under {args.dagger_raw}", flush=True)
+          f"mode {args.dagger_mode}; episodes under {args.dagger_raw}, RAW under {args.dagger_raw}/raw",
+          flush=True)
     return runner
