@@ -390,10 +390,14 @@ class ControlApp:
             "models": model_catalog.model_descriptions(self.settings),
         }
 
+    def _dagger_disabled_reason(self) -> str:
+        if self.settings.dagger_live:
+            return "G7 手部接管随真机客户端启用：请先启动真机客户端"
+        return "G7 手部接管未启用：控制台需以 --dagger-live 或 --dagger-sim-socket 启动"
+
     def dagger_snapshot(self):
         if self.dagger is None:
-            return {"available": False, "live_ready": False,
-                    "error": "G7 手部接管未启用：控制台需以 --dagger-live 或 --dagger-sim-socket 启动"}
+            return {"available": False, "live_ready": False, "error": self._dagger_disabled_reason()}
         try:
             return dict(self.dagger.request("status"), available=True)
         except (OSError, ValueError) as exc:
@@ -738,7 +742,7 @@ class ControlApp:
                 return saved
             if route.startswith("/api/dagger/"):
                 if self.dagger is None:
-                    raise ValueError("G7 手部接管未启用：控制台需以 --dagger-live 或 --dagger-sim-socket 启动")
+                    raise ValueError(self._dagger_disabled_reason())
                 op = route.removeprefix("/api/dagger/")
                 if op not in ("start", "done", "key", "finish"):
                     raise ValueError("未知 DAgger 操作")
