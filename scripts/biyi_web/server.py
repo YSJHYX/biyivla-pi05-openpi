@@ -59,6 +59,7 @@ class Settings:
     g05_checkpoint_root: Path | None = None
     g05_python: str | None = None
     evaluation_dir: Path = REPO_ROOT / "data" / "evaluations"
+    dagger_sim_socket: Path | None = None
 
 
 def discover_checkpoints(root: Path, model_family: str = "pi05") -> list[dict]:
@@ -338,6 +339,9 @@ class ControlApp:
         self.model = ManagedProcess("model", self.log)
         self.robot = ManagedProcess("robot", self.log)
         self.cameras = cameras or CameraHub(settings.avp_root, self.log)
+        from scripts.biyi_web.dagger import SimDaggerClient
+
+        self.dagger = SimDaggerClient(settings.dagger_sim_socket) if settings.dagger_sim_socket else None
         self.handoff = "idle"
         self.mutation_lock = threading.RLock()
         self.inference_lock = threading.Lock()
@@ -366,6 +370,7 @@ class ControlApp:
             "robot": self.robot.snapshot(),
             "cameras": self.cameras.snapshot(),
             "handoff": self.handoff,
+            "dagger": self.dagger_snapshot(),
             "inference": inference,
             "settings": {
                 "checkpoint_root": str(self.settings.checkpoint_root.resolve()),
@@ -377,6 +382,14 @@ class ControlApp:
             "control_token": self.token,
             "models": model_catalog.model_descriptions(self.settings),
         }
+
+    def dagger_snapshot(self):
+        if self.dagger is None:
+            return {"available": False, "live_ready": False, "error": "实物 G7 接管尚未验收"}
+        try:
+            return dict(self.dagger.request("status"), available=True)
+        except (OSError, ValueError) as exc:
+            return {"available": False, "live_ready": False, "error": str(exc)}
 
     def _check_model_choice(self, payload: dict) -> str:
         loaded = self.model.config.get("model_family", "pi05")
@@ -684,9 +697,32 @@ class ControlApp:
                     "evaluation", f"评估已保存：{saved['path']}；步骤成功率 {saved['record']['success_rate_percent']}%"
                 )
                 return saved
+            if route.startswith("/api/dagger/"):
+                if self.dagger is None:
+                    raise ValueError("实物 G7 接管尚未验收；仅开放显式模拟会话")
+                op = route.removeprefix("/api/dagger/")
+                if op not in ("start", "done", "key", "finish"):
+                    raise ValueError("未知 DAgger 操作")
+                return self.dagger.request(op, payload)
+            if self.dagger is not None:
+                if route in ("/api/robot/stop", "/api/robot/emergency-stop"):
+                    return self.dagger.request(route.rsplit("/", 1)[-1])
+                if route in {
+                    "/api/model/start",
+                    "/api/cameras/start",
+                    "/api/robot/prepare",
+                    "/api/robot/enable",
+                    "/api/robot/handoff",
+                    "/api/inference",
+                }:
+                    raise ValueError("G7 模拟控制台禁止启动真实设备或模型")
             if self.handoff != "idle" and route in {
-                    "/api/model/start", "/api/cameras/start", "/api/robot/prepare",
-                    "/api/robot/enable", "/api/inference"}:
+                "/api/model/start",
+                "/api/cameras/start",
+                "/api/robot/prepare",
+                "/api/robot/enable",
+                "/api/inference",
+            }:
                 raise ValueError("交权期间禁止重新启动或使能")
             if route == "/api/robot/handoff":
                 if self.handoff != "idle" or self.robot.state not in ("running", "awaiting_enable"):
@@ -944,6 +980,7 @@ def main() -> None:
     parser.add_argument("--robot-python", default=sys.executable)
     parser.add_argument("--avp-root", type=Path, default=Settings.avp_root)
     parser.add_argument("--emergency-snapshot-dir", type=Path, default=DEFAULT_SNAPSHOT_DIR)
+    parser.add_argument("--dagger-sim-socket", type=Path, help="仅离线 G7 模拟 IPC，禁止实物执行")
     parser.add_argument("--evaluation-dir", type=Path, default=Settings.evaluation_dir)
     parser.add_argument("--g05-root", type=Path, default=REPO_ROOT.parent / "TestVLA")
     parser.add_argument("--g05-checkpoint-root", type=Path, default=None)

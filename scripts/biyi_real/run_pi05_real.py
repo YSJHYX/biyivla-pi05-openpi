@@ -43,7 +43,7 @@ REAL_STARTUP_ARM_SPEED_PERCENT = 25
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Run pi05/g05 17D checkpoint actions on RM65 + SG100 " "(arm joint radians; hand SG100 SDK-user radians)."
+            "Run pi05/g05 17D checkpoint actions on RM65 + SG100 (arm joint radians; hand SG100 SDK-user radians)."
         )
     )
     parser.add_argument("--prompt", required=True, help="Task instruction sent to the selected policy")
@@ -193,6 +193,7 @@ def _make_observation(
     resize_images: bool = True,
     hand_driver: Any = None,
     hand_state_source: str = "checkpoint_command_proxy",
+    include_offline_frames: bool = False,
 ) -> tuple[dict[str, Any], str]:
     now_ns = time.monotonic_ns()
     arm_feedback = arm_backend.joint_state()
@@ -235,6 +236,8 @@ def _make_observation(
         },
         "prompt": prompt,
     }
+    if include_offline_frames:
+        observation["_offline_camera_frames"] = (head, wrist)
     return observation, hand_source
 
 
@@ -244,7 +247,25 @@ def _wait_until(deadline_ns: int) -> None:
         time.sleep(remaining_s)
 
 
-def _run_control_loop(
+def _run_control_loop(*, offline_dagger=None, **kwargs) -> None:
+    # No CLI argument or production caller can enable this test-only injection.
+    # SDK-user/canonical mapping has not been validated for live DAgger.
+    if offline_dagger is not None:
+        for name in ("arm_backend", "hand_backend", "head_camera", "wrist_camera"):
+            if getattr(kwargs[name], "offline_simulation", False) is not True:
+                raise RuntimeError("Offline DAgger requires simulated devices; live mapping is unverified")
+    try:
+        _execute_control_loop(offline_dagger=offline_dagger, **kwargs)
+    finally:
+        if offline_dagger is not None:
+            # The last published target is reported after its send; collect it before closing.
+            drain = getattr(kwargs["arm_backend"], "drain_command_events", None)
+            if drain is not None:
+                offline_dagger.record_arm_events(drain())
+            offline_dagger.close()
+
+
+def _execute_control_loop(
     *,
     args: argparse.Namespace,
     worker: runtime.AsyncPolicyWorker,
@@ -261,6 +282,7 @@ def _run_control_loop(
     hand_driver: Any = None,
     hand_state_source: str = "checkpoint_command_proxy",
     hold: hand_hold.HandHold | None = None,
+    offline_dagger: Any = None,
 ) -> None:
     period_ns = round(1e9 / CONTROL_HZ)
     period_s = 1.0 / CONTROL_HZ
@@ -342,9 +364,46 @@ def _run_control_loop(
                 last_hold_engaged = hold.engaged
                 print(f"[HAND-HOLD] {'engaged' if hold.engaged else 'released'} tick={completed_steps}")
 
+        arm_events = None
+        if offline_dagger is not None:
+            if not hand_backend.enabled:
+                raise RuntimeError("Offline hand backend is not enabled")
+            # ArmCommandSent carries the post-limiter command and its send time,
+            # one control tick after the publish; None means the backend has no sender report.
+            drain = getattr(arm_backend, "drain_command_events", None)
+            if drain is not None:
+                arm_events = drain()
+                # These reports belong to earlier ticks, so they are kept even when none records a row.
+                offline_dagger.record_arm_events(arm_events)
+            observation, _ = _make_observation(
+                arm_backend=arm_backend,
+                hand_state_proxy=hand_state_proxy,
+                head_camera=head_camera,
+                wrist_camera=wrist_camera,
+                image_tools=image_tools,
+                prompt=args.prompt,
+                resize_images=False,
+                include_offline_frames=True,
+                hand_driver=hand_driver,
+                hand_state_source=hand_state_source,
+            )
+            selected = np.asarray(
+                offline_dagger.select(time.monotonic_ns(), np.concatenate((arm_q, hand_q)), observation),
+                dtype=np.float64,
+            )
+            if selected.shape != (17,) or not np.isfinite(selected).all():
+                raise RuntimeError("Invalid offline hand selection")
+            if not np.array_equal(selected[:6], arm_q):
+                raise RuntimeError("G7 has no arm command authority")
+            hand_q = selected[6:]
+
         # Arm values are RM65 radians. Hand values remain in the checkpoint's
         # SG100 SDK-user-radian domain through the vendor API boundary.
-        arm_backend.send_joint_target(arm_q)
+        if offline_dagger is not None:
+            arm_publish_stamp = time.monotonic_ns()
+            arm_backend.send_joint_target(arm_q, command_bundle_id=completed_steps)
+        else:
+            arm_backend.send_joint_target(arm_q)
         if hand_backend.enabled:
             hand_result = hand_backend.submit(
                 hand_q,
@@ -355,6 +414,16 @@ def _run_control_loop(
             if hand_result.accepted:
                 hand_state_proxy[:] = hand_result.effective_checkpoint_qcmd_rad
                 last_hand_reason = None
+                if offline_dagger is not None:
+                    offline_dagger.committed(
+                        hand_result,
+                        arm_q,
+                        tick=completed_steps,
+                        arm_publish_stamp=arm_publish_stamp,
+                        arm_events=arm_events,
+                    )
+            elif offline_dagger is not None:
+                raise RuntimeError(f"Offline hand command rejected: {hand_result.reason}")
             elif hand_result.reason != last_hand_reason:
                 print("[REAL-HAND] command rejected:", hand_result.reason)
                 last_hand_reason = hand_result.reason
@@ -397,6 +466,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             print("[WEB-CONTROL] emergency_ready", flush=True)
         deps = _load_runtime_dependencies()
         from sg100_teleop.control.station_authority import require_motion
+
         authority = require_motion("inference")
         client_class = deps["WebsocketClientPolicy"]
         worker = runtime.AsyncPolicyWorker(lambda: client_class(args.server_host, args.server_port))

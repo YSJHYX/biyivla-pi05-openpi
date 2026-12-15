@@ -24,6 +24,8 @@ class Element {
   hasAttribute(name) { return this.attributes.has(name); }
   removeAttribute(name) { this.attributes.delete(name); }
   querySelector() { return this.details ||= new Element(); }
+  contains(target) { return target === this; }
+  focus() {}
 }
 
 function readyState(family = "pi05", mode = "rtc") {
@@ -47,6 +49,7 @@ function page(snapshot = readyState(), prompt = "") {
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => [match[1], new Element()]));
   elements.get("horizon").value = "8";
   elements.get("prompt").value = prompt;
+  const windowEvents = {};
   const context = vm.createContext({
     scenario: snapshot,
     document: {
@@ -56,13 +59,15 @@ function page(snapshot = readyState(), prompt = "") {
       },
       querySelectorAll() { return []; },
     },
-    window: { location: { host: "127.0.0.1:7860" }, addEventListener() {} },
+    window: { location: { host: "127.0.0.1:7860" }, addEventListener(name, callback) { windowEvents[name] = callback; } },
     localStorage: { setItem() {} },
     fetch() { throw new Error("Offline UI tests must not send API commands"); },
   });
   vm.runInContext(withoutStartup, context);
   vm.runInContext("state = scenario; selectedFamily = state.model.config.model_family; online = true; render();", context);
   return {
+    key: (event) => windowEvents.keydown(event),
+    network: (fn) => { context.fetch = fn; context.setTimeout = () => 0; context.clearTimeout = () => {}; },
     get: (id) => elements.get(id),
     run: (code) => vm.runInContext(`${code}; render();`, context),
     input(value) {
@@ -191,3 +196,70 @@ for (const [family, checked, effective] of [
     assert.equal(ui.get("hold-status").sent.payload.hand_hold, effective);
   });
 }
+
+if (process.env.G7_HTTP_BASE) test("actual G7 button sends HTTP through separate simulation runner", async () => {
+  const base = process.env.G7_HTTP_BASE;
+  const snapshot = await (await fetch(base + "/api/state")).json();
+  const ui = page(snapshot);
+  ui.network((url, options) => fetch(base + url, options));
+  ui.run(`token = ${JSON.stringify(snapshot.control_token)}`);
+  assert.equal(ui.get("dagger-start").disabled, false);
+  await ui.get("dagger-start").listeners.click();
+  await ui.get("dagger-start").listeners.click(); // duplicate must leave one recording session
+  let state;
+  for (let n=0; n<100; n++) {
+    state = await (await fetch(base+"/api/state")).json();
+    if (state.dagger.phase === "correcting") break;
+    await new Promise(resolve => setTimeout(resolve,20));
+  }
+  assert.equal(state.dagger.phase, "correcting");
+  assert.equal(state.dagger.writers,1);
+  assert.equal(state.dagger.arm_matches,true);
+  await ui.get("robot-stop").listeners.click();
+  state = await (await fetch(base+"/api/state")).json();
+  assert.equal(state.dagger.state,"stopped");
+});
+
+test("mode key requires session ownership and focused panel, never input typing", () => {
+  const snapshot=readyState();
+  snapshot.dagger={available:true,state:"running",phase:"returning"};
+  const ui=page(snapshot);
+  const sent=[];
+  ui.run('daggerCommand = (op,key) => { $("dagger-status").sent = {op,key}; }');
+  ui.get("dagger-focus").listeners.click();
+  const panel=ui.get("dagger-controls");
+  const event={key:"2",target:panel,preventDefault() {}};
+  ui.key(event);
+  assert.equal(ui.get("dagger-status").sent, undefined);
+  ui.run('daggerOwner = "test-owner"');
+  ui.key({...event,target:{tagName:"INPUT"}});
+  ui.key({...event,target:{isContentEditable:true}});
+  ui.key({...event,repeat:true});
+  assert.equal(ui.get("dagger-status").sent, undefined);
+  ui.key(event);
+  assert.equal(ui.get("dagger-status").sent.op,"key");
+  assert.equal(ui.get("dagger-status").sent.key,"2");
+});
+
+for (const key of ["1","2","3","5","6"]) test(`G7 mode key ${key} stays scoped to owned panel`, () => {
+  const snapshot=readyState();
+  snapshot.dagger={available:true,state:"running",phase:"correcting"};
+  const ui=page(snapshot);
+  ui.run('daggerOwner="owner"; daggerCommand=(op,key)=>{ $("dagger-status").sent={op,key}; }');
+  ui.get("dagger-focus").listeners.click();
+  const event={key,target:ui.get("dagger-controls"),preventDefault(){}};
+  for (const target of [{tagName:"INPUT"},{tagName:"TEXTAREA"},{tagName:"SELECT"},{isContentEditable:true},{}]) ui.key({...event,target});
+  assert.equal(ui.get("dagger-status").sent,undefined);
+  ui.key(event);
+  assert.equal(ui.get("dagger-status").sent.key,key);
+  assert.equal(ui.get("dagger-status").sent.op,"key");
+});
+test("key 4 explains SCRIPT source and never sends G7 or arm commands", () => {
+  const snapshot=readyState();
+  snapshot.dagger={available:true,state:"running",phase:"correcting"};
+  const ui=page(snapshot);
+  ui.run('daggerOwner="owner"; toast=(message)=>{$("dagger-status").message=message;}; daggerCommand=()=>{throw new Error("no command expected");}');
+  ui.get("dagger-focus").listeners.click();
+  ui.key({key:"4",target:ui.get("dagger-controls"),preventDefault(){}});
+  assert.match(ui.get("dagger-status").message,/脚本控制源/);
+});

@@ -12,6 +12,9 @@ const checkpointChoices = { pi05: "", g05: "" };
 let mode = "standard";
 let state = null;
 let token = "";
+let daggerOwner = null;
+let daggerSequence = 0;
+let daggerKeyboard = false;
 let cursor = 0;
 let displayedLogs = 0;
 let online = false;
@@ -232,6 +235,16 @@ function disable(id, condition) {
 }
 
 function render() {
+  const dg = state?.dagger;
+  const dgActive = online && dg?.available && dg?.state === "running";
+  $("dagger-start").disabled = !dgActive || !dg.can_start || pending.has("dagger-start");
+  $("dagger-done").disabled = !dgActive || !daggerOwner || dg.phase !== "correcting";
+  $("dagger-focus").disabled = !dgActive || !daggerOwner || !["armed", "correcting", "returning"].includes(dg.phase);
+  $("dagger-finish").disabled = !dgActive || !daggerOwner || !dg.can_finish;
+  $("dagger-status").textContent = dg?.available
+    ? `离线模拟 · ${dg.phase} · 实际模式 ${dg.mode} · 臂由策略控制 · 录制 ${dg.rows} 帧。模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指；4 为脚本源，G7 接管不适用。回初始位后按 2，确认生效再结束。`
+    : (dg?.error || "实物 G7 接管尚未验收");
+
   if (!state) return;
   const model = state.model;
   const robot = state.robot;
@@ -354,6 +367,11 @@ function render() {
   if (handingOff) for (const id of ["model-start", "camera-start", "robot-prepare", "robot-enable"]) disable(id, true);
   disable("robot-stop", !robotActive || robotStopping || stopPending);
   disable("robot-emergency-stop", !robotActive || robotStopping || stopPending);
+  if (state?.dagger?.available) {
+    $("robot-stop").disabled = !online || stopPending || state.dagger.state !== "running";
+    $("robot-emergency-stop").disabled = !online || stopPending || state.dagger.state === "estopped";
+  }
+
   $("robot-stop").lastChild.textContent = robot.state === "stopping" || pending.has("robot-stop") ? " 正在停止…" : " 停止执行";
   disable("infer-once", handingOff || !modelReady || !fresh || robotActive || inferenceBusy || !hasPrompt);
   disable("state17", robotActive || inferenceBusy);
@@ -531,8 +549,38 @@ $("robot-handoff").addEventListener("click", () => {
   if (window.confirm("停止发送并关闭推理入口？真机交接需要独立的停稳和释放验据。"))
     mutate("robot-handoff", "/api/robot/handoff", {}, "交权已开始");
 });
-$("robot-stop").addEventListener("click", () => mutate("robot-stop", "/api/robot/stop", {}, "已发送 Ctrl-C，正在退出真机客户端"));
-$("robot-emergency-stop").addEventListener("click", () => mutate("robot-emergency-stop", "/api/robot/emergency-stop", {}, "紧急停止已触发：D 禁用 → 保存 JSON → Ctrl-C"));
+async function daggerCommand(op, key) {
+  if (pending.has("dagger-start")) return;
+  pending.add("dagger-start");
+  render();
+  try {
+    const reply = await api(`/api/dagger/${op}`, {
+      method: "POST", headers: {"Content-Type":"application/json", "X-Control-Token":token},
+      body: JSON.stringify({owner:daggerOwner, sequence:daggerSequence+1, key}),
+    });
+    if (op === "start") { daggerOwner = reply.owner; daggerSequence = 0; }
+    else daggerSequence += 1;
+    await refreshState();
+  } catch (error) { toast(error.message, true); }
+  finally { pending.delete("dagger-start"); render(); }
+}
+$("dagger-start").addEventListener("click", () => daggerCommand("start"));
+$("dagger-done").addEventListener("click", () => daggerCommand("done"));
+$("dagger-finish").addEventListener("click", () => daggerCommand("finish"));
+$("dagger-focus").addEventListener("click", () => {
+  daggerKeyboard = true;
+  $("dagger-controls").focus();
+});
+window.addEventListener("keydown", (event) => {
+  const target = event.target;
+  if (!daggerKeyboard || !daggerOwner || event.repeat || target?.isContentEditable ||
+      ["INPUT", "TEXTAREA", "SELECT"].includes(target?.tagName) ||
+      !$("dagger-controls").contains(target) || !["armed", "correcting", "returning"].includes(state?.dagger?.phase)) return;
+  if (event.key === "4") { event.preventDefault(); toast("4 为脚本控制源，不适用于 G7 手部接管", true); return; }
+  if (["1","2","3","5","6"].includes(event.key)) { event.preventDefault(); daggerCommand("key", event.key); }
+});
+$("robot-stop").addEventListener("click", () => mutate("robot-stop", "/api/robot/stop", {}, state?.dagger?.available ? "模拟执行已停止" : "已发送 Ctrl-C，正在退出真机客户端"));
+$("robot-emergency-stop").addEventListener("click", () => mutate("robot-emergency-stop", "/api/robot/emergency-stop", {}, state?.dagger?.available ? "模拟急停已锁定" : "紧急停止已触发：D 禁用 → 保存 JSON → Ctrl-C"));
 $("infer-once").addEventListener("click", () => {
   try {
     const values = JSON.parse($("state17").value);
