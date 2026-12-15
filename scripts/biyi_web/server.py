@@ -60,6 +60,12 @@ class Settings:
     g05_python: str | None = None
     evaluation_dir: Path = REPO_ROOT / "data" / "evaluations"
     dagger_sim_socket: Path | None = None
+    dagger_live: bool = False
+    glove_port: str | None = None
+    glove_sdk_dir: Path | None = None
+    aperture_neutral_mm: float | None = None
+    aperture_active_mm: float | None = None
+    dagger_raw_dir: Path = REPO_ROOT / "data" / "g7_dagger"
 
 
 def discover_checkpoints(root: Path, model_family: str = "pi05") -> list[dict]:
@@ -339,9 +345,9 @@ class ControlApp:
         self.model = ManagedProcess("model", self.log)
         self.robot = ManagedProcess("robot", self.log)
         self.cameras = cameras or CameraHub(settings.avp_root, self.log)
-        from scripts.biyi_web.dagger import SimDaggerClient
+        from scripts.biyi_web.dagger import DaggerClient
 
-        self.dagger = SimDaggerClient(settings.dagger_sim_socket) if settings.dagger_sim_socket else None
+        self.dagger = DaggerClient(settings.dagger_sim_socket) if settings.dagger_sim_socket else None
         self.handoff = "idle"
         self.mutation_lock = threading.RLock()
         self.inference_lock = threading.Lock()
@@ -385,11 +391,16 @@ class ControlApp:
 
     def dagger_snapshot(self):
         if self.dagger is None:
-            return {"available": False, "live_ready": False, "error": "实物 G7 接管尚未验收"}
+            return {"available": False, "live_ready": False,
+                    "error": "G7 手部接管未启用：控制台需以 --dagger-live 或 --dagger-sim-socket 启动"}
         try:
             return dict(self.dagger.request("status"), available=True)
         except (OSError, ValueError) as exc:
-            return {"available": False, "live_ready": False, "error": str(exc)}
+            return {"available": False, "live_ready": False, "error": self._dagger_unavailable(exc)}
+
+    def _dagger_unavailable(self, exc) -> str:
+        # A live runner makes its socket while starting up and removes it when it exits.
+        return f"真机客户端的接管通道不可用：{exc.strerror or exc}" if self.dagger.live else str(exc)
 
     def _check_model_choice(self, payload: dict) -> str:
         loaded = self.model.config.get("model_family", "pi05")
@@ -593,7 +604,32 @@ class ControlApp:
                 "--max-control-steps",
                 str(max_steps),
             ]
+            if self.settings.dagger_live:
+                command += self._dagger_arguments()
             self.robot.start(command, config, self.environment())
+
+    def _dagger_arguments(self) -> list[str]:
+        """The live takeover travels inside the real runner, in a private directory made per run."""
+        settings = self.settings
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+        private = settings.dagger_raw_dir / stamp
+        private.mkdir(parents=True, mode=0o700)
+        private.parent.chmod(0o700)
+        from scripts.biyi_web.dagger import DaggerClient
+
+        self.dagger = DaggerClient(private / "runner.sock", live=True)
+        self.log("system", f"G7 手部接管已随真机客户端启用；录制目录 {private}")
+        arguments = [
+            "--g7-dagger",
+            "--glove-port", str(settings.glove_port),
+            "--aperture-neutral-mm", str(settings.aperture_neutral_mm),
+            "--aperture-active-mm", str(settings.aperture_active_mm),
+            "--dagger-socket", str(private / "runner.sock"),
+            "--dagger-raw", str(private / "episodes"),
+        ]
+        if settings.glove_sdk_dir is not None:
+            arguments += ["--glove-sdk-dir", str(settings.glove_sdk_dir)]
+        return arguments
 
     def infer_once(self, payload: dict) -> None:
         from openpi_client import image_tools
@@ -699,11 +735,29 @@ class ControlApp:
                 return saved
             if route.startswith("/api/dagger/"):
                 if self.dagger is None:
-                    raise ValueError("实物 G7 接管尚未验收；仅开放显式模拟会话")
+                    raise ValueError("G7 手部接管未启用：控制台需以 --dagger-live 或 --dagger-sim-socket 启动")
                 op = route.removeprefix("/api/dagger/")
                 if op not in ("start", "done", "key", "finish"):
                     raise ValueError("未知 DAgger 操作")
-                return self.dagger.request(op, payload)
+                try:
+                    return self.dagger.request(op, payload)
+                except OSError as exc:
+                    if not self.dagger.live:
+                        raise
+                    raise ValueError(self._dagger_unavailable(exc)) from None
+            if self.dagger is not None and self.dagger.live:
+                if route == "/api/robot/stop":
+                    # Close the recording first; the runner removes its socket as it exits.
+                    with contextlib.suppress(OSError, ValueError):
+                        self.dagger.request("stop")
+                    self.robot.stop()
+                    return {"ok": True}
+                if route == "/api/robot/emergency-stop":
+                    # The real emergency path acts on the hardware; the runner is latched after it.
+                    self.robot.emergency_stop()
+                    with contextlib.suppress(OSError, ValueError):
+                        self.dagger.request("emergency-stop")
+                    return {"ok": True}
             if self.dagger is not None:
                 if route in ("/api/robot/stop", "/api/robot/emergency-stop"):
                     return self.dagger.request(route.rsplit("/", 1)[-1])
@@ -981,6 +1035,14 @@ def main() -> None:
     parser.add_argument("--avp-root", type=Path, default=Settings.avp_root)
     parser.add_argument("--emergency-snapshot-dir", type=Path, default=DEFAULT_SNAPSHOT_DIR)
     parser.add_argument("--dagger-sim-socket", type=Path, help="仅离线 G7 模拟 IPC，禁止实物执行")
+    parser.add_argument("--dagger-live", action="store_true",
+                        help="在真机客户端里启用 G7 手部接管并录制（实物执行；需同时给出手套串口和指尖距离标定）")
+    parser.add_argument("--glove-port", help="--dagger-live 用的 G7 串口")
+    parser.add_argument("--glove-sdk-dir", type=Path,
+                        help="G7 SDK 目录（默认 $G7_SDK_DIR 或 ~/G7_sdk_1.2.8.7_linux_x86_64）")
+    parser.add_argument("--aperture-neutral-mm", type=float, help="张开手的拇指尖–食指尖距离")
+    parser.add_argument("--aperture-active-mm", type=float, help="捏紧时的拇指尖–食指尖距离")
+    parser.add_argument("--dagger-raw-dir", type=Path, default=Settings.dagger_raw_dir, help="接管录制目录")
     parser.add_argument("--evaluation-dir", type=Path, default=Settings.evaluation_dir)
     parser.add_argument("--g05-root", type=Path, default=REPO_ROOT.parent / "TestVLA")
     parser.add_argument("--g05-checkpoint-root", type=Path, default=None)
@@ -993,6 +1055,15 @@ def main() -> None:
     for executable in (args.policy_python, args.robot_python):
         if not Path(executable).is_file():
             parser.error(f"Python 环境不存在：{executable}")
+    if args.dagger_live and args.dagger_sim_socket:
+        parser.error("--dagger-live 与 --dagger-sim-socket 不能同时使用")
+    if args.dagger_live and not (args.glove_port and args.aperture_neutral_mm is not None
+                                 and args.aperture_active_mm is not None):
+        parser.error("--dagger-live 需要同时给出 --glove-port、--aperture-neutral-mm 和 --aperture-active-mm")
+    if args.aperture_neutral_mm is not None and not (
+            args.aperture_active_mm is not None
+            and 0.0 <= args.aperture_active_mm < args.aperture_neutral_mm):
+        parser.error("指尖距离标定需要 0 <= active < neutral，单位毫米")
     app = ControlApp(Settings(**vars(args)))
     server = ControlServer((args.host, args.port), app)
     # RemoteCamera must use the actual port, including during port=0 tests.

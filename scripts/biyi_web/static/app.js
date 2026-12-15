@@ -241,9 +241,12 @@ function render() {
   $("dagger-done").disabled = !dgActive || !daggerOwner || dg.phase !== "correcting";
   $("dagger-focus").disabled = !dgActive || !daggerOwner || !["armed", "correcting", "returning"].includes(dg.phase);
   $("dagger-finish").disabled = !dgActive || !daggerOwner || !dg.can_finish;
+  const number = (value, digits = 2) => (value == null || Number.isNaN(Number(value)) ? "—" : Number(value).toFixed(digits));
   $("dagger-status").textContent = dg?.available
-    ? `离线模拟 · ${dg.phase} · 实际模式 ${dg.mode} · 臂由策略控制 · 录制 ${dg.rows} 帧。模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指；4 为脚本源，G7 接管不适用。回初始位后按 2，确认生效再结束。`
-    : (dg?.error || "实物 G7 接管尚未验收");
+    ? (dg.simulation === false
+      ? `实物 · ${dg.phase === "idle" && dg.refused ? `上次接管被拒：${dg.refused}。` : ""}手套闭合量 ${number(dg.glove?.closure)}（指尖 ${number(dg.glove?.aperture_mm, 1)} mm）· 手爪闭合量 ${number(dg.hand_closure)} · ${dg.phase} · 模式 ${dg.mode} · 录制 ${dg.rows} 帧。接管前让手套闭合量接近手爪闭合量；模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指。回初始位后按 2，确认生效再结束。`
+      : `离线模拟 · ${dg.phase} · 实际模式 ${dg.mode} · 臂由策略控制 · 录制 ${dg.rows} 帧。模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指；4 为脚本源，G7 接管不适用。回初始位后按 2，确认生效再结束。`)
+    : (dg?.error || "G7 手部接管未启用");
 
   if (!state) return;
   const model = state.model;
@@ -367,7 +370,8 @@ function render() {
   if (handingOff) for (const id of ["model-start", "camera-start", "robot-prepare", "robot-enable"]) disable(id, true);
   disable("robot-stop", !robotActive || robotStopping || stopPending);
   disable("robot-emergency-stop", !robotActive || robotStopping || stopPending);
-  if (state?.dagger?.available) {
+  if (state?.dagger?.available && state.dagger.simulation !== false) {
+    // A simulation console stops its runner only; the live one keeps the real robot buttons.
     $("robot-stop").disabled = !online || stopPending || state.dagger.state !== "running";
     $("robot-emergency-stop").disabled = !online || stopPending || state.dagger.state === "estopped";
   }
@@ -579,8 +583,13 @@ window.addEventListener("keydown", (event) => {
   if (event.key === "4") { event.preventDefault(); toast("4 为脚本控制源，不适用于 G7 手部接管", true); return; }
   if (["1","2","3","5","6"].includes(event.key)) { event.preventDefault(); daggerCommand("key", event.key); }
 });
-$("robot-stop").addEventListener("click", () => mutate("robot-stop", "/api/robot/stop", {}, state?.dagger?.available ? "模拟执行已停止" : "已发送 Ctrl-C，正在退出真机客户端"));
-$("robot-emergency-stop").addEventListener("click", () => mutate("robot-emergency-stop", "/api/robot/emergency-stop", {}, state?.dagger?.available ? "模拟急停已锁定" : "紧急停止已触发：D 禁用 → 保存 JSON → Ctrl-C"));
+const daggerSimulation = () => Boolean(state?.dagger?.available) && state.dagger.simulation !== false;
+$("robot-stop").addEventListener("click", () => mutate("robot-stop", "/api/robot/stop", {},
+  state?.dagger?.simulation === false ? "接管录制已关闭，正在退出真机客户端"
+    : daggerSimulation() ? "模拟执行已停止" : "已发送 Ctrl-C，正在退出真机客户端"));
+$("robot-emergency-stop").addEventListener("click", () => mutate("robot-emergency-stop", "/api/robot/emergency-stop", {},
+  state?.dagger?.simulation === false ? "紧急停止已触发：D 禁用 → 保存 JSON → Ctrl-C；接管已锁定"
+    : daggerSimulation() ? "模拟急停已锁定" : "紧急停止已触发：D 禁用 → 保存 JSON → Ctrl-C"));
 $("infer-once").addEventListener("click", () => {
   try {
     const values = JSON.parse($("state17").value);

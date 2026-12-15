@@ -78,12 +78,12 @@
               <div id="robot-progress" class="robot-progress" aria-live="polite"><span class="progress-mark"></span><div><strong id="robot-progress-title">准备开始一次推理</strong><span id="robot-progress-description">加载模型、连接相机并填写指令后，可连接真机。</span></div></div>
               <p id="robot-prepare-message" class="help" role="status" aria-live="polite">请先加载模型、连接两路相机并填写任务指令。</p>
               <div class="robot-actions"><button id="robot-prepare" class="button secondary" aria-describedby="robot-prepare-message" disabled><svg><use href="#i-link"/></svg>连接并进入初始位姿</button><button id="robot-enable" class="button primary" disabled><svg><use href="#i-play"/></svg>开始执行</button><button id="robot-stop" class="button secondary" title="相当于在真机客户端终端按下 Ctrl-C" disabled><svg><use href="#i-stop"/></svg>停止执行</button><button id="robot-handoff" class="button secondary" disabled>停止并交权</button><span id="handoff-status"></span><button id="robot-emergency-stop" class="button danger emergency" disabled><svg><use href="#i-stop"/></svg>紧急停止</button></div><p class="help stop-note">停止执行：发送 Ctrl-C，按原有流程退出真机客户端。紧急停止：MuJoCo D 禁用 → 保存臂 6 维 + 手 11 维绝对关节角 JSON（rad）→ Ctrl-C 退出。</p>
-              <section id="dagger-controls" tabindex="0" aria-label="G7 DAgger 模拟控制">
+              <section id="dagger-controls" tabindex="0" aria-label="G7 手部接管">
                 <button id="dagger-start" class="button secondary" disabled>G7 手部接管并录制</button>
                 <button id="dagger-done" class="button secondary" disabled>任务完成</button>
                 <button id="dagger-focus" class="button secondary" disabled>启用手型数字键</button>
                 <button id="dagger-finish" class="button secondary" disabled>结束 DAgger 录制</button>
-                <p id="dagger-status" class="help">实物 G7 接管尚未验收。</p>
+                <p id="dagger-status" class="help">G7 手部接管未启用。</p>
               </section>
               <div id="emergency-snapshot-panel" class="emergency-snapshot" hidden><div><strong>紧急停止关节角快照</strong><a id="download-emergency-snapshot" class="text-button" href="/api/robot/emergency-snapshot" download>下载 JSON</a></div><code id="emergency-snapshot-path"></code><p id="emergency-snapshot-message" class="help"></p></div>
             </div>
