@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import os
 from pathlib import Path
 import signal
 import sys
@@ -38,6 +39,9 @@ REAL_STARTUP_ARM_Q_RAD = np.deg2rad(
     )
 )
 REAL_STARTUP_ARM_SPEED_PERCENT = 25
+# Grasp mode keys of the G7 session; g7_dagger checks them against the session's own table.
+DAGGER_MODE_KEYS = ("1", "2", "3", "5", "6")
+DAGGER_ONLY_ARGUMENTS = ("glove_port", "aperture_neutral_mm", "aperture_active_mm", "dagger_socket", "dagger_raw")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -105,6 +109,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help="Stop after N 30 Hz ticks; 0 runs until Ctrl-C",
     )
+    # Live G7 hand takeover. Described here so that parsing never needs the AVP-SG100 package;
+    # scripts/biyi_real/g7_dagger.py, loaded only when --g7-dagger is given, checks them.
+    group = parser.add_argument_group("live G7 hand takeover", "Off unless --g7-dagger is given")
+    group.add_argument("--g7-dagger", action="store_true",
+                       help="Let a G7 glove take over the SG100 hand from the console and record the episode")
+    group.add_argument("--glove-port", help="G7 serial port, separate from --hand-port")
+    group.add_argument("--glove-sdk-dir", type=Path,
+                       default=Path(os.environ.get("G7_SDK_DIR", str(Path.home() / "G7_sdk_1.2.8.7_linux_x86_64"))),
+                       help="G7 SDK directory (default: $G7_SDK_DIR or ~/G7_sdk_1.2.8.7_linux_x86_64)")
+    group.add_argument("--glove-baudrate", type=int, default=921600)
+    group.add_argument("--aperture-neutral-mm", type=float, help="Thumb tip - index tip distance of the open hand")
+    group.add_argument("--aperture-active-mm", type=float, help="The same for the pinched hand")
+    group.add_argument("--dagger-mode", choices=DAGGER_MODE_KEYS, default="5",
+                       help="Grasp mode the hand is taken over in (default 5, PINCH)")
+    group.add_argument("--dagger-socket", type=Path, help="Private Unix socket for the console; must not exist")
+    group.add_argument("--dagger-raw", type=Path, help="Directory the takeover episodes are recorded under")
     return parser
 
 
@@ -151,6 +171,14 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--hand-hold-release-ticks must be >= 1")
     if not args.prompt.strip():
         raise ValueError("--prompt must not be empty")
+    if not args.g7_dagger:
+        for name in DAGGER_ONLY_ARGUMENTS:
+            if getattr(args, name) is not None:
+                raise ValueError(f"--{name.replace('_', '-')} needs --g7-dagger")
+        return
+    from scripts.biyi_real import g7_dagger
+
+    g7_dagger.validate_arguments(args)
 
 
 def validate_server_metadata(metadata: dict[str, Any]) -> bool:
@@ -248,9 +276,9 @@ def _wait_until(deadline_ns: int) -> None:
 
 
 def _run_control_loop(*, offline_dagger=None, **kwargs) -> None:
-    # No CLI argument or production caller can enable this test-only injection.
-    # SDK-user/canonical mapping has not been validated for live DAgger.
-    if offline_dagger is not None:
+    # The offline injection takes simulated devices only. A takeover of real devices is carried
+    # by the runner that main() builds under --g7-dagger; no simulated flag can produce one.
+    if offline_dagger is not None and not getattr(offline_dagger, "live", False):
         for name in ("arm_backend", "hand_backend", "head_camera", "wrist_camera"):
             if getattr(kwargs[name], "offline_simulation", False) is not True:
                 raise RuntimeError("Offline DAgger requires simulated devices; live mapping is unverified")
@@ -449,6 +477,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
     _validate_args(args)
     _bootstrap_import_paths(args.avp_root)
+    if args.g7_dagger and args.hand_hold:
+        # The hold would overwrite the takeover's hand target after the session chose it.
+        args.hand_hold = False
+        print("[G7-DAGGER] hand hold is off: the glove owns the hand during a takeover")
 
     authority = None
     chunk_buffer = None
@@ -459,6 +491,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     hand_driver = None
     hand_backend = None
     hand_state_proxy = None
+    dagger = None
     previous_emergency_handler = signal.signal(signal.SIGUSR1, request_emergency_stop)
 
     try:
@@ -544,9 +577,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             gross_follow_error_rad=np.deg2rad(20.0),
             arm_not_moving_stop=False,
             on_event=arm_event,
-            # No consumer drains the command archive on this path (latest_command_sent
-            # stays available); a live adapter that records sends enables and drains it.
-            record_command_events=False,
+            # Nothing drains the command archive on the policy's own path (latest_command_sent
+            # stays available); a G7 takeover records every send and drains it each tick.
+            record_command_events=bool(args.g7_dagger),
         )
         arm_backend.connect()
 
@@ -592,6 +625,17 @@ def main(argv: Sequence[str] | None = None) -> None:
             dtype=np.float64,
         ).copy()
         print("[REAL-HAND] startup target anchored with MODE7 zero output")
+
+        if args.g7_dagger:
+            # Before the robot is enabled: the glove and the console socket must be up, and the
+            # takeover's home is the arm state the policy starts from.
+            from scripts.biyi_real import g7_dagger
+
+            measured = arm_backend.joint_state()
+            home_arm = (np.asarray(measured.q_rad, dtype=np.float64) if measured is not None and measured.valid
+                        else np.asarray(REAL_STARTUP_ARM_Q_RAD, dtype=np.float64))
+            dagger = g7_dagger.start(args, hand_backend=hand_backend, hand_sdk_user=hand_state_proxy,
+                                     home_arm=home_arm)
 
         initial_observation, hand_source = _make_observation(
             arm_backend=arm_backend,
@@ -651,6 +695,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             hand_driver=hand_driver,
             hand_state_source=hand_state_source,
             hold=hold,
+            offline_dagger=dagger,
         )
     except EmergencyStopRequested:
         try:
@@ -665,8 +710,19 @@ def main(argv: Sequence[str] | None = None) -> None:
             print("\n[REAL] Emergency handler finished; Ctrl-C received; stopping", flush=True)
     except KeyboardInterrupt:
         print("\n[REAL] Ctrl-C received; stopping")
+    except Exception as exc:
+        # A console stop or emergency stop ends the run the way Ctrl-C does; anything else is a fault.
+        if dagger is None or not dagger.console_stop(exc):
+            raise
+        print(f"\n[G7-DAGGER] console ended the run ({exc}); stopping", flush=True)
     finally:
         signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+        if dagger is not None:
+            # Recording, socket and glove go first, while the hand still holds its last command.
+            try:
+                dagger.close()
+            except Exception as exc:  # noqa: BLE001 - cleanup continues to the devices
+                print(f"[G7-DAGGER] close failed: {exc}", flush=True)
         if chunk_buffer is not None:
             chunk_buffer.discard()
         # Cleanup must still run if persistent authority storage has failed.

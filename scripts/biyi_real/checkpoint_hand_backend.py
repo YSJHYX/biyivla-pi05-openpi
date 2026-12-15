@@ -83,6 +83,11 @@ class CheckpointSG100Backend:
         self._last_cycle_candidate: np.ndarray | None = None
         self._crc_baseline = 0
 
+    @property
+    def sdk_user_range_rad(self) -> tuple[np.ndarray, np.ndarray]:
+        """What every submitted checkpoint command is clipped to, in radians."""
+        return np.deg2rad(self._sdk_min_deg), np.deg2rad(self._sdk_max_deg)
+
     def _apply_sdk_ranges(self, checkpoint_qcmd_rad: Any) -> tuple[np.ndarray, np.ndarray]:
         requested = np.asarray(checkpoint_qcmd_rad, dtype=np.float64)
         if requested.shape != (HAND_DOF,) or not np.all(np.isfinite(requested)):

@@ -1,13 +1,18 @@
-"""Mock-only lifecycle adapter between the canonical G7 session and the runner.
+"""Lifecycle adapter between the canonical G7 session and the runner.
+
+Used by the offline rehearsal with simulated devices and, with ``live=True``, by the
+runner started with ``--g7-dagger``. ``live`` says the episode ran on real hardware; it
+is still not training-ready.
 
 The session and its feedback are canonical radians; the checkpoint hand backend
 takes SG100 SDK-user radians. The outbound hardware map (``SG100HardwareMap``,
 the same F_cmd the AVP line applies once at the vendor boundary) converts at
-that boundary only. Rows keep the canonical state and target next to the
-SDK-user action, and the arm side keeps the backend's own ``ArmCommandSent``
-events. Canonical/SDK-user agreement on hardware is a test assumption until a
-live adapter is validated. RAW media uses the AVP bounded writer. The manifest
-forbids using these synthetic episodes for training.
+that boundary only. Live, the conversion also clips to the backend's own SDK-user
+range: the canonical range is wider than the vendor's at seven joint corners, and a
+command the backend clipped itself would come back acknowledged differently. Rows
+keep the canonical state and target next to the SDK-user action, and the arm side
+keeps the backend's own ``ArmCommandSent`` events. RAW media uses the AVP bounded
+writer. The manifest marks no episode training-ready.
 """
 
 import json
@@ -19,10 +24,16 @@ ARM_COMMAND_MAX_AGE_NS = 100_000_000  # RAW max_arm_command_age_ns
 
 
 class OfflineDagger:
-    def __init__(self, session, feedback_provider, directory):
+    def __init__(self, session, feedback_provider, directory, *, live=False, sdk_user_range_rad=None):
         self.session = session
         self.feedback_provider = feedback_provider
         self.directory = Path(directory)
+        self.live = bool(live)
+        if self.live and sdk_user_range_rad is None:
+            raise ValueError("a live recorder needs the hand backend's SDK-user range")
+        self.sdk_low_rad = self.sdk_high_rad = None
+        if sdk_user_range_rad is not None:
+            self.sdk_low_rad, self.sdk_high_rad = (np.asarray(bound, dtype=np.float64) for bound in sdk_user_range_rad)
         if self.directory.exists():
             raise ValueError("episode must not already exist")
         self.directory.parent.mkdir(parents=True, exist_ok=True)
@@ -51,7 +62,10 @@ class OfflineDagger:
 
     def to_checkpoint(self, canonical):
         """Canonical hand command -> SG100 SDK-user radians, converted once here."""
-        return self.map.canonical_to_actual(np.asarray(canonical, dtype=np.float64))
+        sdk_user = self.map.canonical_to_actual(np.asarray(canonical, dtype=np.float64))
+        if self.sdk_low_rad is not None:
+            sdk_user = np.clip(sdk_user, self.sdk_low_rad, self.sdk_high_rad)
+        return sdk_user
 
     def to_canonical(self, checkpoint):
         """Mock device only: the exact algebraic inverse of the outbound map."""
@@ -111,8 +125,11 @@ class OfflineDagger:
         effective = np.asarray(result.effective_checkpoint_qcmd_rad, dtype=np.float64)
         if effective.shape != (11,) or not np.isfinite(effective).all():
             raise RuntimeError("hand acknowledgement must be finite 11D")
-        if not np.array_equal(effective, submitted[6:]):
-            raise RuntimeError("mock command acknowledgement differs")
+        # A simulated hand echoes its command exactly. The real backend converts through
+        # degrees and slews by the session's own step, so live allows rounding noise only.
+        tolerance = 1e-9 if self.live else 0.0
+        if not np.allclose(effective, submitted[6:], atol=tolerance, rtol=0):
+            raise RuntimeError("hand command acknowledgement differs")
         arm = np.asarray(arm, dtype=np.float64)
         if not np.array_equal(arm, submitted[:6]):
             raise RuntimeError("arm command differs")
@@ -131,7 +148,8 @@ class OfflineDagger:
                         {
                             "episode_source": "online_takeover",
                             "input_source": "g7",
-                            "simulation": True,
+                            "simulation": not self.live,
+                            "hardware_execution": self.live,
                             "training_ready": False,
                             "label_contract": "hand_only",
                             "coordinate_mapping": "canonical_to_sdk_user",
