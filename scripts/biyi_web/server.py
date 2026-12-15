@@ -66,6 +66,7 @@ class Settings:
     aperture_neutral_mm: float | None = None
     aperture_active_mm: float | None = None
     dagger_raw_dir: Path = REPO_ROOT / "data" / "g7_dagger"
+    no_station_lock: bool = False
 
 
 def discover_checkpoints(root: Path, model_family: str = "pi05") -> list[dict]:
@@ -606,6 +607,8 @@ class ControlApp:
             ]
             if self.settings.dagger_live:
                 command += self._dagger_arguments()
+            if self.settings.no_station_lock:
+                command.append("--no-station-lock")
             self.robot.start(command, config, self.environment())
 
     def _dagger_arguments(self) -> list[str]:
@@ -1043,6 +1046,8 @@ def main() -> None:
     parser.add_argument("--aperture-neutral-mm", type=float, help="张开手的拇指尖–食指尖距离")
     parser.add_argument("--aperture-active-mm", type=float, help="捏紧时的拇指尖–食指尖距离")
     parser.add_argument("--dagger-raw-dir", type=Path, default=Settings.dagger_raw_dir, help="接管录制目录")
+    parser.add_argument("--no-station-lock", action="store_true",
+                        help="真机客户端不取工位运动锁（工位负责人的选择：此后不再检查是否有其他发送方、是否重启、手是否已停）")
     parser.add_argument("--evaluation-dir", type=Path, default=Settings.evaluation_dir)
     parser.add_argument("--g05-root", type=Path, default=REPO_ROOT.parent / "TestVLA")
     parser.add_argument("--g05-checkpoint-root", type=Path, default=None)

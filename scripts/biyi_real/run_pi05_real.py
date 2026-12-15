@@ -109,6 +109,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help="Stop after N 30 Hz ticks; 0 runs until Ctrl-C",
     )
+    parser.add_argument("--no-station-lock", action="store_true",
+                        help="Run without the station motion interlock (the station owner's choice: nothing then "
+                             "checks for another sender, a reboot or a released hand)")
     # Live G7 hand takeover. Described here so that parsing never needs the AVP-SG100 package;
     # scripts/biyi_real/g7_dagger.py, loaded only when --g7-dagger is given, checks them.
     group = parser.add_argument_group("live G7 hand takeover", "Off unless --g7-dagger is given")
@@ -477,6 +480,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
     _validate_args(args)
     _bootstrap_import_paths(args.avp_root)
+    if args.no_station_lock:
+        from sg100_teleop.control.station_authority import waive_station_lock
+
+        waive_station_lock()
+        print("[STATION] motion interlock waived by --no-station-lock: nothing checks for another "
+              "sender, a reboot or a released hand in this run", flush=True)
     if args.g7_dagger and args.hand_hold:
         # The hold would overwrite the takeover's hand target after the session chose it.
         args.hand_hold = False
