@@ -4,26 +4,28 @@
 
 ## 复测
 
-在 π0.5 隔离工作树运行下面的 CPU 验收。测试自行创建本机临时 HTTP、私有 Unix IPC、独立 mock 进程和合成图像，不需要实际设备。
+测试文件不放在任何一棵工作树里，也不进本地提交。它们在 /data/projects/g7_dagger_scratch/tests，由同一个入口按组运行，运行时不向工作树写文件。测试自行创建本机临时 HTTP、私有 Unix IPC、独立 mock 进程和合成图像，不需要实际设备。
 
 ```bash
-G7_OFFLINE_ROOT=/home/heymandex2025/g7-offline G7_DATA_ENGINEERING_ROOT=/home/heymandex2025/data-g7-offline G7_LEROBOT_PYTHON=/data/projects/biyivla_pi05/openpi/.venv/bin/python PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/home/heymandex2025/g7-offline:/home/heymandex2025/pi05-g7-web /data/projects/VisionProTeleop/.venv/bin/python -m pytest -q -rs -p no:cacheprovider scripts/biyi_web/dagger_test.py scripts/biyi_web/server_test.py scripts/biyi_real/runtime_test.py scripts/biyi_real/offline_dagger_test.py scripts/biyi_web/offline_pipeline_test.py
-node --test scripts/biyi_web/frontend_test.cjs
+/data/projects/g7_dagger_scratch/run_tests.sh            # 全部五组
+/data/projects/g7_dagger_scratch/run_tests.sh session    # G7 会话、零贴拢接管、手套取时、捏合闭合、臂发送归档
+/data/projects/g7_dagger_scratch/run_tests.sh tool       # 手套 + SG100 排练工具（进程内，dry-run）
+/data/projects/g7_dagger_scratch/run_tests.sh web        # 离线 DAgger 钩子、Web 控制台、生产循环 mock、RAW 干跑、前端
+/data/projects/g7_dagger_scratch/run_tests.sh data       # data-g7-offline 的 hand-only 导出
+/data/projects/g7_dagger_scratch/run_tests.sh mask       # 暂停中的 mask 训练路径 CPU 单元检查
 ```
 
-AVP 配套回归命令包含 SDK ABI 编译探针，但不打开 SDK 设备连接。
-
-```bash
-G7_SDK_DIR=/home/heymandex2025/桌面/G7_sdk_1.2.8.7_linux_x86_64 /data/projects/VisionProTeleop/.venv/bin/python -m pytest -q -rs sg100_teleop/tests/test_g7_intervention.py sg100_teleop/tests/test_g7_hand_teleop.py sg100_teleop/tests/test_grasp_mode.py sg100_teleop/tests/test_vla_raw_recorder.py sg100_teleop/tests/test_arm_hand_resume.py sg100_teleop/tests/test_vla_curated_pipeline.py
-```
+2026-12-15 最终代码：session 76、tool 17、web 80、前端 24、data 79（3 跳过）、mask 15，全部通过。各组串行执行，并行会因机器负载让前端用例超时。两棵树原有的既有测试（g7-offline 的 sg100_teleop/tests、pi05-g7-web 的 scripts/biyi_web/server_test.py 与 scripts/biyi_real/runtime_test.py、data-g7-offline 的 tests）仍按原方式在树内运行；AVP 侧的命令带 SDK ABI 编译探针，但不打开 SDK 设备连接。
 
 ## 闭环范围
 
 单项集成测试 test_http_ipc_production_loop_modes_and_same_recording 串联真实 Web HTTP、私有 IPC、独立进程中的生产 _run_control_loop mock 和 AVP BoundedMediaWriter。页面按钮另由 Node DOM 模拟器调用并发送真实 HTTP，浏览器渲染未验收。
 
-正常 Mode 5 接管自动准备 recorder 和相对锚点，不要求另按 C/A。推理循环里没有形态，策略留下的手部只在预设形态附近，所以接管首拍不再要求逐轴相等：偏差不超过 0.20 rad 时先经过一段与模式切换同路径、不记标签的收敛段，超过则拒绝接管。回位判定使用 0.10 rad 邻域，因为回位由策略自身完成。策略仍每步提供完整 17D，模式键没有机械臂操作权，手部由同一个模拟 backend.submit 发送。1=FREE、2=HAND、3=CLAW、5=PINCH、6=TWO_FINGER。4 按既有源码属于 SCRIPT 控制源，G7 在线纠正不适用，前后端均拒绝并说明。键盘仅在会话持有者启用操作权且焦点处于控制面板时有效，输入框和可编辑区域不截获。
+正常 Mode 5 接管自动准备 recorder 和相对锚点，不要求另按 C/A。推理循环里没有形态，策略留下的手部只在预设形态附近，所以接管首拍不再要求逐轴相等：偏差不超过 0.20 rad 时接管即时生效且手不动，预设被整体平移到策略留下的姿态上，首个命令等于该姿态，电机仍留在指间也不会被贴拢；超过则拒绝接管。平移量在固定关节上一直保留；在由闭合量驱动的关节（PINCH 的 index_j2、thumb_j2）上，随人手离开接管时的闭合量线性放开（0.15 的闭合量行程内放完），之后回到预设自身的关节耦合；平移后的目标仍受 canonical 限位裁剪。请求的模式切换落在预设本身，接管时继承的量随之清零。回位判定使用 0.10 rad 邻域，因为回位由策略自身完成。策略仍每步提供完整 17D，模式键没有机械臂操作权，手部由同一个模拟 backend.submit 发送。1=FREE、2=HAND、3=CLAW、5=PINCH、6=TWO_FINGER。4 按既有源码属于 SCRIPT 控制源，G7 在线纠正不适用，前后端均拒绝并说明。键盘仅在会话持有者启用操作权且焦点处于控制面板时有效，输入框和可编辑区域不截获。
 
 模式过渡复用已有 GraspModeController 和 JointCommandFilter。人工纠正同样经过默认参数的 JointCommandFilter：共享 ClosureSignalConditioner 的闩锁在松手时一步释放，过滤后成为与 AVP 线相同的 4 rad/s 斜坡，记录的是生效命令。Mode 6 固定 index_j1 的 π/2 预设在离线适配内受既有 canonical 1.57 上限约束，没有放宽边界。反馈和目标均确认后才记录 mode_event，包含请求/生效单调时间和 generation。过渡、固定预设与收尾没有专家标签，模式切换不自动停录。回位由模拟策略自身预定轨迹产生，任务完成后等待初始位置，按 2 并确认实际 HAND 生效，最后手动结束同一条录制。结束录制不恢复旧策略手部块。
+
+手套取时：会话曾要求 0 <= now − 帧时间，而 now 由调用方在 poll 之前取。G7 以 125 Hz 解码，一帧落在两者之间就比 tick 更新，会被判成 G7 unavailable 并终止接管（回放里每拍约 0.6% 的概率，真机接管几秒内必然中断）。现在按 max(now, 帧时间) 判手套新鲜度并交给控制器，帧时间领先超过 66.7 ms 才视为时钟故障。回放实测：每拍所用帧的年龄 0–8.0 ms（均值 3.9 ms），每拍跳过 2–5 帧，行时间戳间隔 33.8 ms，频率本身不构成时间戳问题。
 
 缺/过期 G7、断连、失去 Web 心跳和录制失败拒绝启用或锁存故障。普通停止、急停与结束录制分开。默认实物控制台拒绝 DAgger 启用；显式模拟控制台拒绝真实相机、模型、设备和旧整机交权流程启动。
 
@@ -46,3 +48,11 @@ hand_only_v1 显式保存 bool[N,17] expert_action_mask 和 mode generation。RA
 ## G7 捏合信号（离线设计，未接入任何入口）
 
 AVP 的 CLAW/PINCH closure 取自食指 MCP 弯曲角，需要食指掌骨点；G7 没有掌骨传感器，g7_joints_to_hand 沿手掌轴猜测掌骨。在实录 /data/g7_takes/take_01 上这条线路 closure 最高 0.70，闩锁从未触发。g7-offline 的 sg100_teleop/tracking/g7_pinch_closure.py 改用拇指尖–食指尖距离：经过与每个 AVP 特征相同的 UnidirectionalCalibration 归一（neutral→0、active→1、截断），下游 ClosureSignalConditioner 与 GraspModeController 不变，因此记录值只是 closure 的函数，仍落在预设保证的范围和 task-1 训练集的手部数值范围内。按余弦定理，该距离与食指指节处两指尖的夹角近似成正比，五轮捏合内两种归一相差不超过 0.06（rms 0.02–0.03）。同一实录的结果：张开 0.000，捏紧保持 1.000（index_j2 84.59°、thumb_j2 −30°），没有逆向跟随。ApertureClosureController 可替换 DirectHandController 交给 OfflineIntervention；neutral/active 需按人标定（take_01 为 113.19 mm / 8.59 mm），CLAW 及其他模式未验证。离线检查脚本是树外的 /data/projects/g7_dagger_scratch/g7_pinch_closure_check.py。
+
+## 手套 + SG100 排练工具（仅测试，不在管线内）
+
+sg100_teleop/run_g7_takeover_check.py 只接 G7 手套和 SG100，不接臂、相机和策略（臂固定在零位），Web 控制台和 π0.5 runner 都到不了它。用途是在实物上检查既有链路 G7 → 特征 → 标定 → 闭合量 → GraspModeController → JointCommandFilter → SG100RestrictedAVPBackend → SG100 对 Mode 5 的遥操，并走一遍真实的 OfflineIntervention 接管。默认 dry-run 打开任何设备：--replay 把 vendor replay.csv 按原速率送入同一条链路，手端是回显所发命令的模拟 SG100。实物必须显式给出 --hand-backend real --hand-port <SG100 口> --glove-port <G7 口>，两个口不能相同。
+
+操作顺序 C 锚定（零输出）、A 使能、P 收敛到模式姿态、T 接管（此刻不动），之后 1/2/3/5/6 切模式、done、stop，D 释放、E 急停、Q 退出。没有 P 到位时 T 被拒绝；急停后只有重启才能重新锚定。走指尖距离时 M 随时打印当前拇指尖–食指尖距离（毫米），换人时用它读张开和指腹相接两个端点，再传给 --aperture-neutral-mm / --aperture-active-mm；原始距离可以越过两端（take_01 为 6.9–116.5 mm），只有闭合量被截到 [0, 1]。每拍写 ticks.csv：阶段、闭合量、生效手部命令（canonical 弧度）、发给 SDK 的目标（度）、手回报（度）及两者之差、所用帧龄、指尖距离；结束时写 summary.json。
+
+take_01 回放的结果（2026-12-15）：闭合量走指尖距离（113.19 mm / 8.59 mm）时全程无拒绝，接管偏差 0.00076 rad、无裁剪，闩锁 348 拍，index_j2 到 84.59°、thumb_j2 到 −30°；闭合量走既有 AVP 标定时机械上同样跑通（切模式、结束都正常），但闩锁从未触发，index_j2 最高 70.2°。相对锚点的含义保持不变：接管时的闭合量握住当时的 index_j2，只有闭合量加锚点偏移达到 1 才走满行程。限制：模拟手把所发命令原样回报，回报误差恒为 0；真实手的跟随误差、F_fb、canonical 映射和 live 手套都还没测，需要在实物上用 real 后端重跑。
