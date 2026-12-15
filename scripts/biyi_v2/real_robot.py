@@ -77,6 +77,8 @@ def open_real_robot(args, *, dependencies=None):
             gross_follow_error_rad=np.deg2rad(20.0),
             arm_not_moving_stop=False,
             on_event=lambda name, detail: print(f"[REAL-ARM] {name}: {detail}"),
+            # Nothing drains the command archive on this path, so it is not kept.
+            record_command_events=False,
         )
         stack.callback(_close_arm, arm)
         arm.connect()

@@ -544,6 +544,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             gross_follow_error_rad=np.deg2rad(20.0),
             arm_not_moving_stop=False,
             on_event=arm_event,
+            # No consumer drains the command archive on this path (latest_command_sent
+            # stays available); a live adapter that records sends enables and drains it.
+            record_command_events=False,
         )
         arm_backend.connect()
 
