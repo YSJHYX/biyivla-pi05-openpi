@@ -1,6 +1,6 @@
 # 掩码训练路径准备状态
 
-隔离树 pi05-mask-acceptance，分支 local/hand-mask-acceptance，基于 92ca5cd。未修改现用 checkout 和其他隔离工作树。只做本地提交，无推送或部署。
+掩码训练路径写在分支 `local/hand-mask-acceptance`（基于 fork 的 main 92ca5cd），2026-12-15 并入 `local/g7-web-offline`（`~/pi05-g7-web`）。现用 checkout 和其他隔离工作树未动。只做本地提交，无推送或部署。
 
 Harry 的指示仍是等真实 G7 DAgger 数据完成质检和导出后，再另行指示完整训练入口验收。当前不执行 CPU 完整入口（`train_pytorch.py --offline-mask-acceptance`），不连接 GPU 容器，不加载真实 π0.5 权重，不加载优化器。
 
@@ -34,7 +34,7 @@ Harry 的指示仍是等真实 G7 DAgger 数据完成质检和导出后，再另
 
 ## 真机 DAgger 链路接入训练侧（2026-12-15，只做了本地 CPU 验证）
 
-隔离树 pi05-mask-acceptance。数据侧的链路（录制 → RAW v4 → 控制台闸门 → AVP curator → D3 → 带掩码导出 → 发布）在 `~/pi05-g7-web` 与 `~/data-g7-offline`，由各自树外的检查覆盖。
+live 录制、RAW v4 归档与训练侧读取都在 `~/pi05-g7-web`（分支 `local/g7-web-offline`）；控制台闸门到发布在 `~/data-g7-offline`，掩码保留的 curator 在 `~/g7-offline`。由 `run_tests.sh` 的树外检查覆盖。
 
 - 设置 `BIYI_DAGGER_LOCAL_ROOT` 指向 BiyiDAgger 的本地快照即开启混训；不设置时训练与之前完全一致。`BIYI_DAGGER_REPO_ID` 默认 `PPPPPilot/BiyiDAgger`，`BIYI_DAGGER_REPEAT` 是每个 DAgger 窗口每轮出现的次数（默认 1）。
 - 读法：`DaggerDataset` 按生产配置派生读取配置，窗口化 `action` 与 `expert_action_mask`；每个 DAgger 帧都有标签，所以每个帧都是一个窗口；窗口在 episode 末尾被 LeRobot 截断的步不带标签。基础示教与 DAgger 行经各自的 repack 后共用同一条生产变换链（含 tokenizer），归一化沿用基础数据集的统计量。
