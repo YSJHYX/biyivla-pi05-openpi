@@ -51,7 +51,7 @@ AVP 的 CLAW/PINCH closure 取自食指 MCP 弯曲角，需要食指掌骨点；
 
 ## 手套 + SG100 排练工具（仅测试，不在管线内）
 
-sg100_teleop/run_g7_takeover_check.py 只接 G7 手套和 SG100，不接臂、相机和策略（臂固定在零位），Web 控制台和 π0.5 runner 都到不了它。用途是在实物上检查既有链路 G7 → 特征 → 标定 → 闭合量 → GraspModeController → JointCommandFilter → SG100RestrictedAVPBackend → SG100 对 Mode 5 的遥操，并走一遍真实的 OfflineIntervention 接管。默认 dry-run 打开任何设备：--replay 把 vendor replay.csv 按原速率送入同一条链路，手端是回显所发命令的模拟 SG100。实物必须显式给出 --hand-backend real --hand-port <SG100 口> --glove-port <G7 口>，两个口不能相同。
+sg100_teleop/run_g7_takeover_check.py 只接 G7 手套和 SG100，不接臂、相机和策略（臂固定在零位），Web 控制台和 π0.5 runner 都到不了它。用途是在实物上检查既有链路 G7 → 特征 → 标定 → 闭合量 → GraspModeController → JointCommandFilter → SG100RestrictedAVPBackend → SG100 对 Mode 5 的遥操，并走一遍真实的 OfflineIntervention 接管。默认 dry-run 打开任何设备：--replay 把 vendor replay.csv 按原速率送入同一条链路，手端是回显所发命令的模拟 SG100。实物必须显式给出 --hand-backend real --hand-port <SG100 口> --glove-port <G7 口>，两个口不能相同。SG100 驱动连接时照旧取工位运动锁 /var/lib/biyi-motion/station-v1；没有预置锁文件的机器在打开任何设备、写任何日志之前就拒绝并说明（预置和每次运行后的恢复由工位管理员按 web_ui/README 的“同机运动仲裁”执行，工具不绕过它）。
 
 操作顺序 C 锚定（零输出）、A 使能、P 收敛到模式姿态、T 接管（此刻不动），之后 1/2/3/5/6 切模式、done、stop，D 释放、E 急停、Q 退出。没有 P 到位时 T 被拒绝；急停后只有重启才能重新锚定。走指尖距离时 M 随时打印当前拇指尖–食指尖距离（毫米），换人时用它读张开和指腹相接两个端点，再传给 --aperture-neutral-mm / --aperture-active-mm；原始距离可以越过两端（take_01 为 6.9–116.5 mm），只有闭合量被截到 [0, 1]。每拍写 ticks.csv：阶段、闭合量、生效手部命令（canonical 弧度）、发给 SDK 的目标（度）、手回报（度）及两者之差、所用帧龄、指尖距离；结束时写 summary.json。
 
