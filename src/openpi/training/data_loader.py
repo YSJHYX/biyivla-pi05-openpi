@@ -1,4 +1,5 @@
 from collections.abc import Iterator, Sequence
+import dataclasses
 import logging
 import multiprocessing
 import os
@@ -174,6 +175,59 @@ def create_torch_dataset(
         dataset = torch.utils.data.Subset(dataset, indices)
 
     return dataset
+
+
+def create_mixed_takeover_dataset(
+    base_config: _config.DataConfig,
+    takeover_config: _config.DataConfig,
+    action_horizon: int,
+    model_config: _model.BaseModelConfig,
+    *,
+    offline_mask_acceptance,
+) -> Dataset:
+    """Base demonstrations and one verified takeover artifact in a single dataset.
+
+    Both halves come from the regular factory, so episode selection and prompts behave as in
+    training. Each half is repacked with its own schema because the artifact's differs (see
+    ``mask_acceptance.takeover_data_config``); the transforms after the repack are shared and
+    applied by ``transform_mixed_takeover_dataset``. Only an explicit offline mask acceptance
+    can add the takeover half.
+    """
+    from openpi.training.mask_acceptance import MixedTakeoverDataset
+
+    (base_repack,) = base_config.repack_transforms.inputs
+    (takeover_repack,) = takeover_config.repack_transforms.inputs
+    # Beyond the model's inputs each half must keep what its labels are made of, a base row's
+    # padding flag and a takeover row's recorded mask; the regular repack drops both.
+    base = TransformedDataset(
+        create_torch_dataset(base_config, action_horizon, model_config),
+        [_transforms.RepackTransform({**base_repack.structure, "actions_is_pad": "action_is_pad"})],
+    )
+    takeover = create_torch_dataset(
+        takeover_config, action_horizon, model_config, offline_mask_acceptance=offline_mask_acceptance
+    )
+    windows = takeover.labelled_windows()
+    takeover = TransformedDataset(
+        takeover, [_transforms.RepackTransform({**takeover_repack.structure, "action_mask": "action_mask"})]
+    )
+    return MixedTakeoverDataset(base, takeover, windows)
+
+
+def transform_mixed_takeover_dataset(
+    dataset: Dataset,
+    data_config: _config.DataConfig,
+    model_action_dim: int,
+    *,
+    skip_norm_stats: bool = False,
+) -> Dataset:
+    """The shared transforms of ``data_config`` over the repacked halves, then each sample's own action mask
+    padded to the model's action dimension."""
+    from openpi.training.mask_acceptance import WithActionMasks
+
+    shared = dataclasses.replace(data_config, repack_transforms=_transforms.Group(inputs=[]))
+    transformed = transform_dataset(dataset, shared, skip_norm_stats=skip_norm_stats)
+    # The same chain the regular loader applies, fetched once so each row is read and decoded once.
+    return WithActionMasks(transformed._transform, dataset, model_action_dim)  # noqa: SLF001
 
 
 def create_rlds_dataset(

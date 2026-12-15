@@ -4,25 +4,28 @@ No optimizer is constructed. No checkpoint is loaded, updated or written.
 """
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
 from pathlib import Path
 import socket
+import sys
 from types import SimpleNamespace
 
 import numpy as np
 import torch
 
-from openpi import transforms
 from openpi.models import model as model_types
+from openpi.models import pi0_config
 from openpi.models_pytorch.pi0_pytorch import PI0Pytorch
-from openpi.policies.biyivla_policy import BiyiVLAInputs
 from openpi.shared import normalize
 from openpi.training import config
 from openpi.training import data_loader
+from openpi.training.mask_acceptance import TAKEOVER_REPO_ID
 from openpi.training.mask_acceptance import OfflineMaskAcceptance
 from openpi.training.mask_acceptance import masked_statistics
+from openpi.training.mask_acceptance import takeover_data_config
 from openpi.training.torch_objective import stage1_loss
 
 
@@ -69,29 +72,12 @@ def fixed_stats(directory):
     return normalize.load(directory), hashlib.sha256((directory / "norm_stats.json").read_bytes()).hexdigest()
 
 
-def data_config(root, repo_id, stats):
-    return config.DataConfig(
-        repo_id=repo_id,
-        local_root=str(root),
-        norm_stats=stats,
-        use_quantile_norm=True,
-        action_sequence_keys=("action",),
-        prompt_from_task=True,
-        repack_transforms=transforms.Group(
-            inputs=[
-                transforms.RepackTransform(
-                    {
-                        "images": {"head": "observation.images.head", "wrist": "observation.images.wrist"},
-                        "state": "observation.state",
-                        "actions": "action",
-                        "prompt": "task",
-                    }
-                )
-            ]
-        ),
-        data_transforms=transforms.Group(inputs=[BiyiVLAInputs()]),
-        model_transforms=transforms.Group(inputs=[transforms.PadStatesAndActions(32)]),
-    )
+def data_config(root, repo_id, stats, horizon):
+    """The production BiyiVLA config: its repack, BiyiVLAInputs and the pi0.5 model transforms, which
+    tokenize the prompt (a prompt string cannot be collated into a batch)."""
+    model = pi0_config.Pi0Config(pi05=True, action_dim=32, action_horizon=horizon)
+    cfg = config.LeRobotBiyiVLADataConfig().create(Path(root), model)
+    return dataclasses.replace(cfg, repo_id=repo_id, local_root=str(root), norm_stats=stats)
 
 
 def clean_fixture(root):
@@ -127,13 +113,14 @@ def load_clean(root, horizon, stats):
     meta = json.loads((Path(root) / "acceptance_source.json").read_text())
     if meta != {"episode_source": "clean_demo", "simulation": True, "training_ready": False}:
         raise ValueError("explicit non-training clean fixture required")
-    cfg = data_config(root, "local/clean-mask-acceptance", stats)
+    cfg = data_config(root, "local/clean-mask-acceptance", stats, horizon)
     return cfg, data_loader.create_torch_dataset(cfg, horizon, None)
 
 
-def load_takeover(artifact, de_root, horizon, stats):
-    ctx = OfflineMaskAcceptance(Path(artifact), Path(de_root), enabled=True)
-    cfg = data_config(Path(artifact) / "dataset", "local/g7-hand-only-inspection", stats)
+def load_takeover(artifact, de_root, horizon, stats, de_python):
+    ctx = OfflineMaskAcceptance(Path(artifact), Path(de_root), enabled=True, data_engineering_python=Path(de_python))
+    # The artifact keeps the storage name of its wrist camera.
+    cfg = takeover_data_config(data_config(Path(artifact) / "dataset", TAKEOVER_REPO_ID, stats, horizon), artifact)
     return cfg, data_loader.create_torch_dataset(cfg, horizon, None, offline_mask_acceptance=ctx)
 
 
@@ -251,6 +238,12 @@ def main(argv=None):
     parser.add_argument("--takeover-artifact", type=Path, required=True)
     parser.add_argument("--data-engineering-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--data-engineering-python",
+        type=Path,
+        default=Path(sys.executable),
+        help="interpreter that imports the data-engineering package for the artifact readback",
+    )
     args = parser.parse_args(argv)
     if args.output.exists():
         parser.error("acceptance output must be new")
@@ -266,7 +259,7 @@ def main(argv=None):
     clean = clean_fixture(args.output / "clean")
     cfg, ds = load_clean(clean, 4, stats)
     results = [verify(cfg, ds, [0, 5], 4, "clean_demo")]
-    cfg, ds = load_takeover(args.takeover_artifact, args.data_engineering_root, 4, stats)
+    cfg, ds = load_takeover(args.takeover_artifact, args.data_engineering_root, 4, stats, args.data_engineering_python)
     results.append(verify(cfg, ds, [0, len(ds) - 1], 4, "online_takeover"))
     report = {
         "status": "PASS",
