@@ -128,7 +128,11 @@ class FakeDataset(Dataset):
 
 
 def create_torch_dataset(
-    data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
+    data_config: _config.DataConfig,
+    action_horizon: int,
+    model_config: _model.BaseModelConfig,
+    *,
+    offline_mask_acceptance=None,
 ) -> Dataset:
     """Create a dataset for training."""
     repo_id = data_config.repo_id
@@ -137,6 +141,15 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
+    if offline_mask_acceptance is not None:
+        from openpi.training.mask_acceptance import VerifiedTakeoverDataset
+
+        return VerifiedTakeoverDataset(data_config, action_horizon, offline_mask_acceptance)
+    if data_config.local_root is not None:
+        from pathlib import Path
+
+        if (Path(data_config.local_root).parent / "offline_manifest.json").is_file():
+            raise ValueError("hand-only inspection artifact requires explicit offline acceptance loader")
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id, root=data_config.local_root)
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,

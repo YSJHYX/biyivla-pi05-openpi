@@ -49,6 +49,7 @@ import openpi.models_pytorch.pi0_pytorch
 import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
 import openpi.training.data_loader as _data
+import openpi.training.torch_objective as _objective
 
 
 def init_logging():
@@ -653,14 +654,7 @@ def train_loop(config: _config.TrainConfig):
                 pg["lr"] = lr_schedule(global_step)
 
             # Forward pass
-            losses = model(observation, actions)
-            # Ensure losses is a tensor and handle different return types
-            if isinstance(losses, list | tuple):
-                losses = torch.stack(losses)
-            elif not isinstance(losses, torch.Tensor):
-                losses = torch.tensor(losses, device=device, dtype=torch.float32)
-
-            loss = losses.mean()
+            loss = _objective.stage1_loss(model, observation, actions)
             if config.name == "pi05_biyi_stage1" and not torch.isfinite(loss):
                 raise RuntimeError("Nonfinite loss; refusing optimizer update")
 
@@ -852,6 +846,11 @@ def train_loop(config: _config.TrainConfig):
 
 
 def main():
+    if sys.argv[1:2] == ["--offline-mask-acceptance"]:
+        from scripts.biyi.mask_training_acceptance import main as acceptance_main
+
+        acceptance_main(sys.argv[2:])
+        return
     init_logging()
     from scripts.biyi.checkpoint_schedule import normalize_checkpoint_argv
 
