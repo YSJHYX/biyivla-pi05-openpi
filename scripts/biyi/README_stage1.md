@@ -223,6 +223,45 @@ With 10,000 steps and save interval 1000, saves occur at 1000, 2000, ..., 10000,
 without an extra 9999 save. The final step is also saved when it is not a
 multiple of the interval, for example 10500.
 
+## Mixing real-robot DAgger data
+
+Real-robot DAgger batches (the hand taken over by the G7 glove while the arm
+runs the policy) are published by the data-engineering console to their own
+dataset, `PPPPPilot/BiyiDAgger`, with the recorded expert labels per frame
+(`expert_action_mask`, bool[17], hand joints only). Training mixes a local
+snapshot of it into every batch, and each sample carries its own labels:
+
+- a base demonstration row supervises all 17 action dimensions on its real steps;
+- a DAgger row supervises only the hand joints its recorded correction labelled;
+  the policy's arm command is never a label and enters neither the flow target
+  nor `x_t`;
+- the steps a window clamps at an episode's end carry no label, from either source.
+
+Normalization stays the base dataset's statistics: DAgger rows hold policy arm
+commands, which must not enter them. Naming the snapshot turns it on; without
+it training is exactly what it was.
+
+```bash
+export BIYI_DAGGER_LOCAL_ROOT=/path/to/BiyiDAgger/snapshot/train  # LeRobot v2.1 dataset root
+export BIYI_DAGGER_REPO_ID=PPPPPilot/BiyiDAgger                   # the default
+export BIYI_DAGGER_REPEAT=1                                      # times each DAgger window appears per pass
+```
+
+The preflight checks the snapshot as it checks the base dataset: float32[17]
+state and action, a bool[17] mask on hand joints only on every frame, the same
+fps as the base dataset, prompts, videos, and a provenance that marks every
+episode a real-robot hand takeover. The formal run manifest records the
+snapshot's identity (`dagger`), so a resume refuses a changed DAgger dataset.
+The memory smoke evidence is bound to it too: run `gpu-smoke` / `h20-smoke`
+with the same variables set. `equivalent_epochs` in the metrics counts base
+exposures only.
+
+Verified locally on CPU, with synthetic data and the exported stand-in of a
+DAgger batch (no training entry, no weights): loading, mixing, the masked loss,
+the preflight and the launch tools (`run_tests.sh dagger`). The training loop,
+GPU, DDP and real DAgger data are not exercised yet; run an H20 smoke with the
+variables set before a formal run.
+
 ## AutoDL 2×H20 Cloud Bring-up Checklist
 
 ### Target instance and software boundary

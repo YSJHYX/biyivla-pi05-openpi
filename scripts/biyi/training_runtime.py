@@ -220,11 +220,41 @@ def restore_backup(backup, run_dir, *, assets_base=None, dataset_root=None):
     return run_dir
 
 
+def dagger_environment(environment=None):
+    """The DAgger source of a mixed run, resolved as the trainer reads it.
+
+    Empty when the run trains on the base demonstrations alone, as before.
+    """
+    env = os.environ if environment is None else environment
+    root = env.get("BIYI_DAGGER_LOCAL_ROOT", "").strip()
+    if not root:
+        return {}
+    repeat = env.get("BIYI_DAGGER_REPEAT", "1").strip()
+    store.require(repeat.isdigit() and int(repeat) > 0, "BIYI_DAGGER_REPEAT must be a positive integer")
+    return {
+        "BIYI_DAGGER_REPO_ID": env.get("BIYI_DAGGER_REPO_ID", "").strip() or store.DAGGER_REPO,
+        "BIYI_DAGGER_LOCAL_ROOT": root,
+        "BIYI_DAGGER_REPEAT": repeat,
+    }
+
+
+def dagger_identity(environment=None):
+    """Identity of the DAgger dataset a mixed run reads, or None without one."""
+    resolved = dagger_environment(environment)
+    if not resolved:
+        return None
+    return store.dagger_identity(
+        Path(resolved["BIYI_DAGGER_LOCAL_ROOT"]),
+        resolved["BIYI_DAGGER_REPO_ID"],
+        int(resolved["BIYI_DAGGER_REPEAT"]),
+    )
+
+
 def smoke_signature(batch, count, *, environment=None):
     env = os.environ if environment is None else environment
     data = Path(env["BIYI_DATASET_LOCAL_ROOT"])
     stats = Path(env["BIYI_ASSETS_BASE_DIR"]) / "pi05_biyi_stage1/biyi_stage1/norm_stats.json"
-    return {
+    signature = {
         "source_commit": store.git("rev-parse", "HEAD"),
         "batch_size": batch,
         "num_gpus": count,
@@ -234,6 +264,11 @@ def smoke_signature(batch, count, *, environment=None):
         "metadata": store.inventory(data / "meta", ["info.json", "episodes.jsonl", "tasks.jsonl"]),
         "norm_stats_sha256": store.digest(stats),
     }
+    # A mixed run's memory depends on its DAgger data too; its smoke evidence is bound to it.
+    dagger = dagger_identity(env)
+    if dagger:
+        signature["dagger"] = dagger
+    return signature
 
 
 def record_memory_smoke(config, device, step):

@@ -29,13 +29,23 @@ Harry 的指示仍是等真实 G7 DAgger 数据完成质检和导出后，再另
 
 - hand_only_v1 episode 在两个校验器里都必须是 `training_ready: false`：AVP curator 记 `MASK_AWARE_TRAINING_LOADER_NOT_CONNECTED`，data-engineering 记 "not eligible for the unmasked training loader"。这是说它不能进无掩码 loader，不是说数据不可用；掩码 loader 要求的正是这个标记。
 - 标准路径对真机 hand_only_v1 的处理是按设计确定的：AVP mask-preserving curator 产出 Curated v1，标准 `export-lerobot` 拒收它（`HAND_ONLY_REQUIRES_OFFLINE_MASKED_ARTIFACT`，writer: "hand_only_v1 cannot be written as unmasked action"），它只能经离线掩码产物进训练。
-- 现在缺的是两段尚未写的代码，不是任何需要"打开"的开关：(1) live 录制（`frames.jsonl` 等）到 RAW v4 的正式适配器，目前只有树外的合成 dry-run 版；(2) 面向真机 episode 的训练可用掩码导出及其读取（data 树 `docs/HAND_ONLY_OFFLINE.md` 预留的下一步），现在只有只收合成的检查产物版。
-- 这两段写的时候，训练侧读取要反过来要求 `hardware_execution: true`、`simulation: false`，合成检查产物永远不能进训练。
+- 真机 DAgger 数据不走上面的合成检查产物：数据工程控制台在批次声明为“真机 DAgger 数据”后，由 AVP curator 清洗、D3 质检、带掩码导出，发布到独立的 `PPPPPilot/BiyiDAgger`；训练侧由 `openpi/training/dagger.py` 读这个发布数据集（见下一节）。
+- 训练侧的 preflight 要求该数据集的 provenance 把每个 episode 都标成真机手部接管（`label_contract: hand_only_v1`、`episode_source: online_takeover`、带 `dagger` 标签）。合成检查产物读不进这条路：它没有 `action` 特征，腕部相机用的是存储角色名，也没有这样的 provenance。
+
+## 真机 DAgger 链路接入训练侧（2026-12-15，只做了本地 CPU 验证）
+
+隔离树 pi05-mask-acceptance。数据侧的链路（录制 → RAW v4 → 控制台闸门 → AVP curator → D3 → 带掩码导出 → 发布）在 `~/pi05-g7-web` 与 `~/data-g7-offline`，由各自树外的检查覆盖。
+
+- 设置 `BIYI_DAGGER_LOCAL_ROOT` 指向 BiyiDAgger 的本地快照即开启混训；不设置时训练与之前完全一致。`BIYI_DAGGER_REPO_ID` 默认 `PPPPPilot/BiyiDAgger`，`BIYI_DAGGER_REPEAT` 是每个 DAgger 窗口每轮出现的次数（默认 1）。
+- 读法：`DaggerDataset` 按生产配置派生读取配置，窗口化 `action` 与 `expert_action_mask`；每个 DAgger 帧都有标签，所以每个帧都是一个窗口；窗口在 episode 末尾被 LeRobot 截断的步不带标签。基础示教与 DAgger 行经各自的 repack 后共用同一条生产变换链（含 tokenizer），归一化沿用基础数据集的统计量。
+- 损失：`stage1_loss(..., masked_training=True)` 是训练路径，不限设备；显式 CPU 验收分支原样保留。DAgger 行只监督被录制的纠正标出的手部关节，策略臂和未标注的手关节既不进 flow 目标也不进 `x_t`；基础示教行在真实步上 17 维全监督。损失是有效元素上的均值。
+- 启动工具：preflight 按基础数据集的方式检查 DAgger 快照（含逐帧标签、fps 一致、provenance）；正式 run manifest 记录 DAgger 快照的身份，换数据后 resume 会被拒；显存冒烟的证据同样绑定 DAgger 快照；`equivalent_epochs` 只计基础示教曝光。
+- 树外检查 `run_tests.sh dagger`（`test_dagger_loader.py`，16 项）：读取与窗口、标签与动作逐行对齐、混合 batch、掩码损失及其隔离、`repeat`、shuffle 与 spawn worker、训练用 loader 与样例 loader、preflight 的接受与拒绝、启动工具的记录；另用数据工程链路对合成批次导出的替身数据集（`make_dagger_lerobot.py`，发布格式：两路视频 + 逐帧 `expert_action_mask`）读了一遍，并可选地把本地真实基础数据集 task3b 第 9 集的 1327 个窗口与 DAgger 窗口放进同一批。
 
 ## 尚未验收或未开启
 
-- 生产训练循环没有接入混训：`train_pytorch.py` 仍是单来源数据集加无掩码的 `stage1_loss(model, observation, actions)`；`stage1_loss(mask=…)` 仍只允许显式 CPU 验收。
-- 上面两段真机链路的代码：录制到 RAW v4 的正式适配器，真机 episode 的训练可用掩码导出。
+- 训练循环接入混训的代码已写（`train_pytorch.py` 用带掩码的 loader 与损失，样例 loader 保持两字段），但没有执行过：没有启动过训练入口，没有加载真实 π0.5 权重、优化器、GPU 或 DDP。要先在 H20 上带 `BIYI_DAGGER_*` 跑一次冒烟。
+- 真机 DAgger 数据还没有一份：`PPPPPilot/BiyiDAgger` 目前是空的，等真机采集、质检和发布。本地检查用的都是合成数据。
 - 归一化统计量沿用基础数据集的。不要对混合数据集不加掩码地重算统计量，那会把策略臂的记录算进去（探针的 `test_stock_unmasked_path_leaks_takeover_arm` 就是这件事）。
-- 没有按来源配比的采样器，基础窗口与接管窗口等概率。
-- 完整入口、真实权重、GPU、真实数据都要等 Harry 后续指示。
+- 来源配比只有 `BIYI_DAGGER_REPEAT`（DAgger 窗口每轮重复的次数），没有按来源采样的采样器。
+- 每个 rank 的损失是该 rank 有效元素上的均值，再由 DDP 平均各 rank 的梯度；各 rank 有效元素数不同时不严格等于全局均值。
