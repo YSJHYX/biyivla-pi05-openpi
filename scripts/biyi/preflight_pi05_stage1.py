@@ -59,6 +59,110 @@ def fingerprint(root: Path, repo_id: str, selected: tuple[int, ...] | None, epis
     }
 
 
+def validate_dagger(source: training_config.DaggerSource, data, model, base_fps, *, require_stats: bool) -> dict:
+    """Check the published DAgger dataset the way the base one is checked, its recorded labels included."""
+    from openpi.training import data_loader
+    from openpi.training.dagger import MASK_FEATURE
+    from openpi.training.dagger import check_provenance
+    from scripts.biyi import checkpoint_store as store
+
+    root = Path(source.local_root)
+    identity = store.dagger_identity(root, source.repo_id, source.repeat)
+    info = json.loads((root / "meta/info.json").read_text())
+    features = info["features"]
+    for key in ("observation.state", "action"):
+        if features[key]["shape"] != [17] or features[key]["dtype"] != "float32":
+            raise ValueError(f"DAgger {key} must be float32[17]")
+    mask_feature = features.get(MASK_FEATURE)
+    if not mask_feature or mask_feature["shape"] != [17] or mask_feature["dtype"] != "bool":
+        raise ValueError(f"DAgger {MASK_FEATURE} must be bool[17]")
+    for key in ("observation.images.head", "observation.images.wrist"):
+        if key not in features:
+            raise ValueError(f"Missing DAgger {key}")
+    # A DAgger window must span the same time as a base one.
+    if info["fps"] != base_fps:
+        raise ValueError(f"DAgger dataset fps {info['fps']} differs from the base dataset's {base_fps}")
+    episodes = [json.loads(line) for line in (root / "meta/episodes.jsonl").read_text().splitlines()]
+    episode_stats = [json.loads(line) for line in (root / "meta/episodes_stats.jsonl").read_text().splitlines()]
+    if [row["episode_index"] for row in episode_stats] != list(range(len(episodes))):
+        raise ValueError("DAgger episode statistics order/count mismatch")
+    tasks = [json.loads(line) for line in (root / "meta/tasks.jsonl").read_text().splitlines()]
+    if not tasks or not all(isinstance(task.get("task"), str) and task["task"].strip() for task in tasks):
+        raise ValueError("DAgger collection-time task prompts are missing")
+    if len(episodes) != info["total_episodes"] or sum(row["length"] for row in episodes) != info["total_frames"]:
+        raise ValueError("DAgger episode/frame totals disagree with info.json")
+    provenance = [json.loads(line) for line in (root / "meta/source_provenance.jsonl").read_text().splitlines()]
+    if len(provenance) != len(episodes):
+        raise ValueError("DAgger provenance must describe every episode")
+    check_provenance(root, len(episodes))
+
+    task_ids = {task["task_index"] for task in tasks}
+    columns = ["episode_index", "frame_index", "task_index", "observation.state", "action", MASK_FEATURE]
+    for index, row in enumerate(episodes):
+        if row["episode_index"] != index or row["length"] <= 0:
+            raise ValueError(f"Invalid DAgger episode metadata at {index}")
+        chunk = index // info["chunks_size"]
+        parquet = root / info["data_path"].format(episode_chunk=chunk, episode_index=index)
+        table = pq.read_table(parquet, columns=columns)
+        if table.num_rows != row["length"]:
+            raise ValueError(f"DAgger episode {index} length mismatch")
+        frames = np.asarray(table["frame_index"].to_pylist()).reshape(-1)
+        episode_ids = np.asarray(table["episode_index"].to_pylist()).reshape(-1)
+        episode_tasks = np.asarray(table["task_index"].to_pylist()).reshape(-1)
+        masks = np.asarray(table[MASK_FEATURE].to_pylist(), dtype=bool)
+        if (
+            masks.shape != (row["length"], 17)
+            or masks[:, :6].any()
+            or not masks.any(axis=1).all()
+            or not np.array_equal(frames, np.arange(row["length"]))
+            or not np.all(episode_ids == index)
+            or not set(episode_tasks).issubset(task_ids)
+        ):
+            raise ValueError(f"DAgger episode {index} must label hand joints on every frame")
+        for key in ("observation.state", "action"):
+            values = np.asarray(table[key].to_pylist(), dtype=np.float32)
+            if values.shape != (row["length"], 17) or not np.isfinite(values).all():
+                raise ValueError(f"DAgger episode {index} {key} violates finite float32[T,17]")
+        for key in ("observation.images.head", "observation.images.wrist"):
+            if features[key]["dtype"] != "video":
+                continue
+            video = root / info["video_path"].format(episode_chunk=chunk, episode_index=index, video_key=key)
+            if not video.is_file() or video.stat().st_size == 0:
+                raise ValueError(f"Missing DAgger {video}")
+
+    # What training reads: a window with its labels, through the production transforms.
+    takeover, repacked = data_loader.create_dagger_takeover_dataset(data, source, model.action_horizon, model)
+    if len(takeover.windows) != len(takeover):
+        raise ValueError("Every DAgger frame must start a window with a label")
+    processed = data_loader.transform_mixed_takeover_dataset(
+        repacked, data, model.action_dim, skip_norm_stats=not require_stats
+    )
+    for index in sorted({0, len(takeover) // 2, len(takeover) - 1}):
+        sample, out = takeover[index], processed[index]
+        if not str(sample["prompt"]).strip():
+            raise ValueError("Empty DAgger task prompt")
+        horizon = (model.action_horizon, 17)
+        padded = (model.action_horizon, model.action_dim)
+        if np.asarray(sample["action"]).shape != horizon or np.asarray(sample["action_mask"]).shape != horizon:
+            raise ValueError(f"Raw DAgger window is not {list(horizon)}")
+        if out["state"].shape != (model.action_dim,) or out["actions"].shape != padded:
+            raise ValueError("Model transform did not pad the DAgger window to 32D")
+        labels = out["action_mask"]
+        if labels.shape != padded or labels.dtype != np.bool_:
+            raise ValueError(f"DAgger labels are not bool{list(padded)}")
+        if (
+            np.any(out["state"][17:])
+            or np.any(out["actions"][:, 17:])
+            or labels[:, 17:].any()
+            or labels[:, :6].any()
+            or not labels.any()
+        ):
+            raise ValueError("DAgger labels must cover hand joints only")
+        if out["image_mask"]["right_wrist_0_rgb"]:
+            raise ValueError("Missing third camera must stay masked")
+    return identity
+
+
 def validate(
     *, require_stats: bool, config: training_config.TrainConfig | None = None
 ) -> tuple[training_config.TrainConfig, dict]:
@@ -179,6 +283,9 @@ def validate(
             stats = data.norm_stats[key]
             if any(np.asarray(value).shape != (17,) for value in (stats.mean, stats.std, stats.q01, stats.q99)):
                 raise ValueError(f"{key} norm stats are not 17D")
+    if config.dagger is not None:
+        # Added after the stats manifest comparison, which describes the base dataset alone.
+        identity["dagger"] = validate_dagger(config.dagger, data, model, info["fps"], require_stats=require_stats)
     raw = create_torch_dataset(data, model.action_horizon, model)
     processed = transform_dataset(raw, data, skip_norm_stats=not require_stats)
     for index in sorted({0, len(raw) // 2, len(raw) - 1}):
@@ -318,16 +425,25 @@ def main() -> None:
             raise SystemExit(1) from None
         raise
     if args.formal:
-        for gate in (
+        gates = [
             "DATASET_CONTRACT",
             "TRAIN_SPLIT",
             "NORM_STATS",
             "BASE_CHECKPOINT",
             "FULL_FINE_TUNING",
             "RTC_DISABLED",
-        ):
+        ]
+        if config.dagger is not None:
+            gates.insert(2, "DAGGER_DATASET")
+        for gate in gates:
             print(f"{gate:<20}= PASS")
         print("FORMAL_PREFLIGHT     = PASS")
+    dagger = identity.get("dagger")
+    if dagger:
+        print(
+            f"DAgger dataset: {dagger['repo_id']} episodes={dagger['episodes']} frames={dagger['frames']} "
+            f"repeat={dagger['repeat']}"
+        )
     print(f"PREFLIGHT PASS: {config.name} {identity['repo_id']} episodes={identity['train_episode_indices']}")
 
 

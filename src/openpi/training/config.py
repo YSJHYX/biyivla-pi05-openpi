@@ -281,6 +281,33 @@ def _biyi_stage1_episode_indices() -> tuple[int, ...] | None:
 
 
 @dataclasses.dataclass(frozen=True)
+class DaggerSource:
+    """A published real-robot DAgger dataset mixed into training with its recorded expert labels."""
+
+    # LeRobot repo id the snapshot was published to.
+    repo_id: str
+    # Pinned local LeRobot snapshot; training never reads the dataset from the Hub.
+    local_root: str
+    # How many times each DAgger window appears per epoch next to the base windows.
+    repeat: int = 1
+
+
+def _biyi_stage1_dagger_source() -> DaggerSource | None:
+    """Optional real-robot DAgger dataset; naming its local snapshot turns the mixed training on."""
+    local_root = os.environ.get("BIYI_DAGGER_LOCAL_ROOT", "").strip()
+    if not local_root:
+        return None
+    repeat = os.environ.get("BIYI_DAGGER_REPEAT", "1").strip()
+    if not repeat.isdigit() or int(repeat) < 1:
+        raise ValueError("BIYI_DAGGER_REPEAT must be a positive integer")
+    return DaggerSource(
+        repo_id=os.environ.get("BIYI_DAGGER_REPO_ID", "").strip() or "PPPPPilot/BiyiDAgger",
+        local_root=local_root,
+        repeat=int(repeat),
+    )
+
+
+@dataclasses.dataclass(frozen=True)
 class LeRobotAlohaDataConfig(DataConfigFactory):
     # If true, will convert joint dimensions to deltas with respect to the current state before passing to the model.
     # Gripper dimensions will remain in absolute values.
@@ -549,6 +576,10 @@ class TrainConfig:
 
     # Determines the data to be trained on.
     data: DataConfigFactory = dataclasses.field(default_factory=FakeDataConfig)
+
+    # Real-robot DAgger data mixed into the training data, each sample with its expert labels. None trains on
+    # the base demonstrations alone, as before.
+    dagger: tyro.conf.Suppress[DaggerSource | None] = None
 
     # Base directory for config assets (e.g., norm stats).
     assets_base_dir: str = "./assets"
@@ -922,6 +953,7 @@ _CONFIGS = [
                 normalization_policy=os.environ.get("BIYI_NORM_CALIBRATION") or None,
             ),
         ),
+        dagger=_biyi_stage1_dagger_source(),
         pytorch_weight_path=os.environ.get("BIYI_BASE_CHECKPOINT_DIR", "./checkpoints/pi05_base_pytorch"),
         assets_base_dir=os.environ.get("BIYI_ASSETS_BASE_DIR", "./assets"),
         checkpoint_base_dir=os.environ.get("BIYI_CHECKPOINT_BASE_DIR", "./checkpoints"),

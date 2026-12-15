@@ -23,6 +23,7 @@ from scripts.biyi.checkpoint_schedule import parse_checkpoint_steps
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL_REPO = "PPPPPilot/BiyiVLA-pi05-checkpoints"
 DATASET_REPO = "PPPPPilot/BiyiVLA"
+DAGGER_REPO = "PPPPPilot/BiyiDAgger"
 RECIPE = REPO_ROOT / "scripts/biyi/configs/pi05_biyi_100ep_fft_v1.json"
 RECIPE_117 = REPO_ROOT / "scripts/biyi/configs/pi05_biyi_117ep_fft_v1.json"
 FORMAL_KINDS = {"formal_100ep_fft", "formal_117ep_fft"}
@@ -130,6 +131,18 @@ def validate_run(run):
         and SHA256.fullmatch(run["dataset"]["lock_sha256"]),
         "Missing immutable artifact hashes",
     )
+    if "dagger" in run:
+        dagger = run["dagger"]
+        require(
+            isinstance(dagger.get("repo_id"), str)
+            and type(dagger.get("repeat")) is int
+            and dagger["repeat"] > 0
+            and type(dagger.get("frames")) is int
+            and dagger["frames"] > 0
+            and set(dagger.get("metadata_sha256", {})) == {"info.json", "episodes.jsonl", "tasks.jsonl"}
+            and all(SHA256.fullmatch(value) for value in dagger["metadata_sha256"].values()),
+            "Invalid DAgger provenance",
+        )
 
 
 def recipe(path=RECIPE):
@@ -197,6 +210,25 @@ def dataset_metadata(path):
     require(all(type(row.get("length")) is int and row["length"] > 0 for row in episodes), "Invalid episode length")
     require(sum(row["length"] for row in episodes) == frames, "Episode lengths disagree with total_frames")
     return {"dataset_episodes": count, "dataset_frames": frames}
+
+
+def dagger_identity(path, repo_id, repeat):
+    """Content identity of a local DAgger snapshot; its recorded labels are checked by the training preflight."""
+    require(
+        isinstance(repo_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_id), "Invalid DAgger repo"
+    )
+    require(type(repeat) is int and repeat > 0, "Invalid DAgger repeat")
+    metadata = dataset_metadata(path)
+    return {
+        "repo_id": repo_id,
+        "local_root": str(Path(path).expanduser().resolve()),
+        "repeat": repeat,
+        "episodes": metadata["dataset_episodes"],
+        "frames": metadata["dataset_frames"],
+        "metadata_sha256": {
+            name: digest(file_at(path, f"meta/{name}")) for name in ("info.json", "episodes.jsonl", "tasks.jsonl")
+        },
+    }
 
 
 def persistent_root(value):

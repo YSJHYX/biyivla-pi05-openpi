@@ -16,11 +16,16 @@ def train_frame_count(root, selected=None):
     return frames
 
 
-def exposure_metrics(completed_steps, batch_size, frames):
+def exposure_metrics(completed_steps, batch_size, frames, dagger_frames=0, dagger_repeat=1):
+    """Base exposures so far. DAgger windows share every pass with the base windows, so only the base
+    share of the samples seen counts towards an epoch of the base demonstrations."""
     if completed_steps < 0 or batch_size <= 0 or frames <= 0:
         raise ValueError("Invalid training exposure")
+    if dagger_frames < 0 or type(dagger_repeat) is not int or dagger_repeat < 1:
+        raise ValueError("Invalid training exposure")
     samples = completed_steps * batch_size
-    return {"global_step": completed_steps, "samples_seen": samples, "equivalent_epochs": samples / frames}
+    base_share = frames / (frames + dagger_frames * dagger_repeat)
+    return {"global_step": completed_steps, "samples_seen": samples, "equivalent_epochs": samples * base_share / frames}
 
 
 def append_metrics(path, payload):

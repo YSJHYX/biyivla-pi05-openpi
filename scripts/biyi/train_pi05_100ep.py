@@ -54,6 +54,7 @@ def build_plan(root, revision, settings, *, resume=False, use_environment_paths=
         environment["BIYI_DATASET_LOCAL_ROOT"] = str(Path(dataset_root).expanduser().resolve())
     environment["BIYI_CHECKPOINT_IO"] = "1"
     environment["BIYI_MEMORY_SMOKE"] = "0"
+    environment.update(runtime.dagger_environment())
     environment["PYTHONPATH"] = str(store.REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")
     environment["BIYI_DDP_TIMEOUT_SECONDS"] = os.environ.get("BIYI_DDP_TIMEOUT_SECONDS", "3600")
     steps = settings["num_train_steps"]
@@ -176,6 +177,9 @@ def validate_storage(plan, settings):
     run_dir = Path(plan["run_dir"])
     if marker:
         record[assets.MARKER] = marker
+    dagger = runtime.dagger_identity(env)
+    if dagger:
+        record["dagger"] = dagger
     if os.environ.get("BIYI_VAL_DATASET_LOCAL_ROOT"):
         from openpi.training.config import get_config
         from scripts.biyi.validation import validation_identity

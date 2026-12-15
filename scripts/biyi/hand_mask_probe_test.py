@@ -150,7 +150,7 @@ def test_no_arm_leakage_in_stats_input_loss_or_gradient(sample):
     assert all(torch.equal(x, z) for x, z in zip(before, after, strict=True))
 
 
-@pytest.mark.parametrize("episode,dimension", [(0, 0), (1, 6)])
+@pytest.mark.parametrize(("episode", "dimension"), [(0, 0), (1, 6)])
 def test_valid_labels_change_gradient(sample, episode, dimension):
     y, state, mask = sample
     stats = action_stats(y, mask)
@@ -167,8 +167,10 @@ def test_windows_and_padding():
     padded = np.zeros_like(valid)
     padded[2, -1] = True
     m = label_mask(["clean_demo", "online_takeover", "online_takeover", "unknown"], segment, valid, padded)
-    assert not m[[0, 1, 3]].any() and not m[2, -1].any()
-    assert m[2, :2, 6:17].all() and m.sum() == 22
+    assert not m[[0, 1, 3]].any()
+    assert not m[2, -1].any()
+    assert m[2, :2, 6:17].all()
+    assert m.sum() == 22
 
 
 def test_stock_unmasked_path_leaks_takeover_arm(sample):

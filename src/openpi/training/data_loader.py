@@ -1,4 +1,5 @@
 from collections.abc import Iterator, Sequence
+import dataclasses
 import logging
 import multiprocessing
 import os
@@ -128,7 +129,11 @@ class FakeDataset(Dataset):
 
 
 def create_torch_dataset(
-    data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
+    data_config: _config.DataConfig,
+    action_horizon: int,
+    model_config: _model.BaseModelConfig,
+    *,
+    offline_mask_acceptance=None,
 ) -> Dataset:
     """Create a dataset for training."""
     repo_id = data_config.repo_id
@@ -137,6 +142,15 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
+    if offline_mask_acceptance is not None:
+        from openpi.training.mask_acceptance import VerifiedTakeoverDataset
+
+        return VerifiedTakeoverDataset(data_config, action_horizon, offline_mask_acceptance)
+    if data_config.local_root is not None:
+        from pathlib import Path
+
+        if (Path(data_config.local_root).parent / "offline_manifest.json").is_file():
+            raise ValueError("hand-only inspection artifact requires explicit offline acceptance loader")
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id, root=data_config.local_root)
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
@@ -161,6 +175,111 @@ def create_torch_dataset(
         dataset = torch.utils.data.Subset(dataset, indices)
 
     return dataset
+
+
+def create_mixed_takeover_dataset(
+    base_config: _config.DataConfig,
+    takeover_config: _config.DataConfig,
+    action_horizon: int,
+    model_config: _model.BaseModelConfig,
+    *,
+    offline_mask_acceptance,
+) -> Dataset:
+    """Base demonstrations and one verified takeover artifact in a single dataset.
+
+    Both halves come from the regular factory, so episode selection and prompts behave as in
+    training. Each half is repacked with its own schema because the artifact's differs (see
+    ``mask_acceptance.takeover_data_config``); the transforms after the repack are shared and
+    applied by ``transform_mixed_takeover_dataset``. Only an explicit offline mask acceptance
+    can add the takeover half.
+    """
+    from openpi.training.mask_acceptance import MixedTakeoverDataset
+
+    (base_repack,) = base_config.repack_transforms.inputs
+    (takeover_repack,) = takeover_config.repack_transforms.inputs
+    # Beyond the model's inputs each half must keep what its labels are made of, a base row's
+    # padding flag and a takeover row's recorded mask; the regular repack drops both.
+    base = TransformedDataset(
+        create_torch_dataset(base_config, action_horizon, model_config),
+        [_transforms.RepackTransform({**base_repack.structure, "actions_is_pad": "action_is_pad"})],
+    )
+    takeover = create_torch_dataset(
+        takeover_config, action_horizon, model_config, offline_mask_acceptance=offline_mask_acceptance
+    )
+    windows = takeover.labelled_windows()
+    takeover = TransformedDataset(
+        takeover, [_transforms.RepackTransform({**takeover_repack.structure, "action_mask": "action_mask"})]
+    )
+    return MixedTakeoverDataset(base, takeover, windows)
+
+
+def create_dagger_takeover_dataset(
+    base_config: _config.DataConfig,
+    dagger: _config.DaggerSource,
+    action_horizon: int,
+    model_config: _model.BaseModelConfig,
+) -> tuple[Dataset, Dataset]:
+    """The published DAgger dataset of ``dagger``, read with the base config's transforms.
+
+    Returns the dataset (its labelled windows are ``windows``) and the same dataset repacked for the
+    shared transforms, which read the base layout plus each window's ``action_mask``.
+    """
+    from openpi.training.dagger import DaggerDataset
+    from openpi.training.dagger import dagger_data_config
+
+    (repack,) = base_config.repack_transforms.inputs
+    takeover = DaggerDataset(dagger_data_config(base_config, dagger), action_horizon, model_config)
+    if not takeover.windows:
+        raise ValueError(f"the DAgger dataset at {dagger.local_root} has no window with a label")
+    repacked = TransformedDataset(
+        takeover, [_transforms.RepackTransform({**repack.structure, "action_mask": "action_mask"})]
+    )
+    return takeover, repacked
+
+
+def create_mixed_dagger_dataset(
+    base_config: _config.DataConfig,
+    dagger: _config.DaggerSource,
+    action_horizon: int,
+    model_config: _model.BaseModelConfig,
+) -> Dataset:
+    """Base demonstrations and a published real-robot DAgger dataset in a single dataset.
+
+    Both halves are read by the regular factory, so episode selection and prompts behave as in
+    training. Each half keeps what its labels are made of through its own repack (see
+    ``create_mixed_takeover_dataset``); the transforms after the repack are shared and applied by
+    ``transform_mixed_takeover_dataset``.
+    """
+    from openpi.training.mask_acceptance import MixedTakeoverDataset
+
+    (repack,) = base_config.repack_transforms.inputs
+    base = TransformedDataset(
+        create_torch_dataset(base_config, action_horizon, model_config),
+        [_transforms.RepackTransform({**repack.structure, "actions_is_pad": "action_is_pad"})],
+    )
+    takeover, repacked = create_dagger_takeover_dataset(base_config, dagger, action_horizon, model_config)
+    logging.info(
+        f"DAgger dataset {dagger.repo_id}: {len(takeover.windows)} labelled windows of {len(takeover)} frames, "
+        f"each repeated {dagger.repeat} times, next to {len(base)} base windows"
+    )
+    return MixedTakeoverDataset(base, repacked, takeover.windows, repeat=dagger.repeat)
+
+
+def transform_mixed_takeover_dataset(
+    dataset: Dataset,
+    data_config: _config.DataConfig,
+    model_action_dim: int,
+    *,
+    skip_norm_stats: bool = False,
+) -> Dataset:
+    """The shared transforms of ``data_config`` over the repacked halves, then each sample's own action mask
+    padded to the model's action dimension."""
+    from openpi.training.mask_acceptance import WithActionMasks
+
+    shared = dataclasses.replace(data_config, repack_transforms=_transforms.Group(inputs=[]))
+    transformed = transform_dataset(dataset, shared, skip_norm_stats=skip_norm_stats)
+    # The same chain the regular loader applies, fetched once so each row is read and decoded once.
+    return WithActionMasks(transformed._transform, dataset, model_action_dim)  # noqa: SLF001
 
 
 def create_rlds_dataset(
@@ -240,7 +359,11 @@ def create_data_loader(
     num_batches: int | None = None,
     skip_norm_stats: bool = False,
     framework: Literal["jax", "pytorch"] = "jax",
-) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
+    masked: bool = False,
+) -> (
+    DataLoader[tuple[_model.Observation, _model.Actions]]
+    | DataLoader[tuple[_model.Observation, _model.Actions, np.ndarray]]
+):
     """Create a data loader for training.
 
     Args:
@@ -250,11 +373,14 @@ def create_data_loader(
         num_batches: Determines the number of batches to return.
         skip_norm_stats: Whether to skip data normalization.
         framework: The framework to use ("jax" or "pytorch").
+        masked: With a DAgger source (``config.dagger``), yield each sample's ``action_mask`` with it.
     """
     data_config = config.data.create(config.assets_dirs, config.model)
     logging.info(f"data_config: {data_config}")
 
     if data_config.rlds_data_dir is not None:
+        if config.dagger is not None:
+            raise ValueError("RLDS data cannot be mixed with a DAgger dataset")
         return create_rlds_data_loader(
             data_config,
             action_horizon=config.model.action_horizon,
@@ -277,6 +403,8 @@ def create_data_loader(
         seed=config.seed,
         skip_norm_stats=skip_norm_stats,
         framework=framework,
+        dagger=config.dagger,
+        masked=masked,
     )
 
 
@@ -293,7 +421,12 @@ def create_torch_data_loader(
     num_workers: int = 0,
     seed: int = 0,
     framework: str = "jax",
-) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
+    dagger: _config.DaggerSource | None = None,
+    masked: bool = False,
+) -> (
+    DataLoader[tuple[_model.Observation, _model.Actions]]
+    | DataLoader[tuple[_model.Observation, _model.Actions, np.ndarray]]
+):
     """Create a data loader for training.
 
     Args:
@@ -310,9 +443,21 @@ def create_torch_data_loader(
         num_workers: The number of worker processes to use. If zero, the data loader will
             execute in the main process.
         seed: The seed to use for shuffling the data.
+        dagger: A published DAgger dataset to mix into every batch, each sample with its labels.
+        masked: Yield ``(observation, actions, action_mask)``; requires ``dagger``.
     """
-    dataset = create_torch_dataset(data_config, action_horizon, model_config)
-    dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
+    if dagger is not None:
+        if framework != "pytorch":
+            raise ValueError("DAgger mixed training is PyTorch-only")
+        dataset = create_mixed_dagger_dataset(data_config, dagger, action_horizon, model_config)
+        dataset = transform_mixed_takeover_dataset(
+            dataset, data_config, model_config.action_dim, skip_norm_stats=skip_norm_stats
+        )
+    else:
+        if masked:
+            raise ValueError("a masked data loader requires a DAgger source")
+        dataset = create_torch_dataset(data_config, action_horizon, model_config)
+        dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
 
     # Use TorchDataLoader for both frameworks
     # For PyTorch DDP, create DistributedSampler and divide batch size by world size
@@ -347,7 +492,7 @@ def create_torch_data_loader(
         framework=framework,
     )
 
-    return DataLoaderImpl(data_config, data_loader)
+    return (MaskedDataLoaderImpl if masked else DataLoaderImpl)(data_config, data_loader)
 
 
 def create_rlds_data_loader(
@@ -574,3 +719,11 @@ class DataLoaderImpl(DataLoader):
     def __iter__(self):
         for batch in self._data_loader:
             yield _model.Observation.from_dict(batch), batch["actions"]
+
+
+class MaskedDataLoaderImpl(DataLoaderImpl):
+    """A mixed dataset's loader: each sample's labels leave with it, bool[batch, horizon, action_dim]."""
+
+    def __iter__(self):
+        for batch in self._data_loader:
+            yield _model.Observation.from_dict(batch), batch["actions"], batch["action_mask"]

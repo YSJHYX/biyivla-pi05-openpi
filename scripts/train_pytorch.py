@@ -49,6 +49,7 @@ import openpi.models_pytorch.pi0_pytorch
 import openpi.shared.normalize as _normalize
 import openpi.training.config as _config
 import openpi.training.data_loader as _data
+import openpi.training.torch_objective as _objective
 
 
 def init_logging():
@@ -132,8 +133,8 @@ def set_seed(seed: int, local_rank: int):
 
 
 def build_datasets(config: _config.TrainConfig):
-    # Use the unified data loader with PyTorch framework
-    data_loader = _data.create_data_loader(config, framework="pytorch", shuffle=True)
+    # Use the unified data loader with PyTorch framework. A DAgger source adds each sample's labels to every batch.
+    data_loader = _data.create_data_loader(config, framework="pytorch", shuffle=True, masked=config.dagger is not None)
     return data_loader, data_loader.data_config()
 
 
@@ -453,11 +454,21 @@ def train_loop(config: _config.TrainConfig):
         validation_loader, validation_identity = build_validation_loader(config, data_config)
         logging.info("Full held-out validation: %s", validation_identity)
     train_frames = None
+    dagger_frames = 0
     if config.name == "pi05_biyi_stage1":
         from scripts.biyi.training_metrics import train_frame_count
 
         train_frames = train_frame_count(data_config.local_root, data_config.episode_indices)
         logging.info("Usable starting-frame samples: %s; horizon tails remain episode-clamped", train_frames)
+        if config.dagger is not None:
+            # The preflight requires a recorded label on every DAgger frame, so each one is a window.
+            dagger_frames = train_frame_count(config.dagger.local_root)
+            logging.info(
+                "Mixed with DAgger dataset %s: %s windows, each repeated %s times per pass",
+                config.dagger.repo_id,
+                dagger_frames,
+                config.dagger.repeat,
+            )
 
     # Log sample images to wandb on first batch
     if is_main and config.wandb_enabled and not resuming:
@@ -633,34 +644,42 @@ def train_loop(config: _config.TrainConfig):
     )
 
     stop_requested = False
+    masked = config.dagger is not None
     while global_step < config.num_train_steps and not stop_requested:
         # Set the starting epoch; TorchDataLoader advances it after each full pass.
         if use_ddp and hasattr(loader, "set_epoch"):
             loader.set_epoch(global_step // len(loader))
 
-        for observation, actions in loader:
+        for batch in loader:
             # Check if we've reached the target number of steps
             if global_step >= config.num_train_steps:
                 break
 
-            # The unified data loader returns (observation, actions) tuple
-            observation = jax.tree.map(lambda x: x.to(device), observation)  # noqa: PLW2901
-            actions = actions.to(torch.float32)  # noqa: PLW2901
-            actions = actions.to(device)  # noqa: PLW2901
+            # The unified data loader returns (observation, actions); with a DAgger source each sample's labels too.
+            observation, actions = batch[0], batch[1]
+            action_mask = batch[2].to(device) if masked else None
+            observation = jax.tree.map(lambda x: x.to(device), observation)
+            actions = actions.to(torch.float32)
+            actions = actions.to(device)
 
             # Update LR
             for pg in optim.param_groups:
                 pg["lr"] = lr_schedule(global_step)
 
             # Forward pass
-            losses = model(observation, actions)
-            # Ensure losses is a tensor and handle different return types
-            if isinstance(losses, list | tuple):
-                losses = torch.stack(losses)
-            elif not isinstance(losses, torch.Tensor):
-                losses = torch.tensor(losses, device=device, dtype=torch.float32)
-
-            loss = losses.mean()
+            if action_mask is None:
+                loss = _objective.stage1_loss(model, observation, actions)
+            else:
+                core = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+                loss = _objective.stage1_loss(
+                    model,
+                    observation,
+                    actions,
+                    mask=action_mask,
+                    noise=core.sample_noise(actions.shape, actions.device),
+                    time=core.sample_time(actions.shape[0], actions.device),
+                    masked_training=True,
+                )
             if config.name == "pi05_biyi_stage1" and not torch.isfinite(loss):
                 raise RuntimeError("Nonfinite loss; refusing optimizer update")
 
@@ -732,7 +751,15 @@ def train_loop(config: _config.TrainConfig):
                         from scripts.biyi.training_metrics import append_metrics
                         from scripts.biyi.training_metrics import exposure_metrics
 
-                        log_payload.update(exposure_metrics(global_step + 1, config.batch_size, train_frames))
+                        log_payload.update(
+                            exposure_metrics(
+                                global_step + 1,
+                                config.batch_size,
+                                train_frames,
+                                dagger_frames=dagger_frames,
+                                dagger_repeat=config.dagger.repeat if config.dagger is not None else 1,
+                            )
+                        )
                         log_payload["system/cpu_peak_rss_bytes"] = (
                             resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
                         )
@@ -852,6 +879,11 @@ def train_loop(config: _config.TrainConfig):
 
 
 def main():
+    if sys.argv[1:2] == ["--offline-mask-acceptance"]:
+        from scripts.biyi.mask_training_acceptance import main as acceptance_main
+
+        acceptance_main(sys.argv[2:])
+        return
     init_logging()
     from scripts.biyi.checkpoint_schedule import normalize_checkpoint_argv
 
