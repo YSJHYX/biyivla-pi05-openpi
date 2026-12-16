@@ -197,11 +197,11 @@ def create_mixed_takeover_dataset(
 
     (base_repack,) = base_config.repack_transforms.inputs
     (takeover_repack,) = takeover_config.repack_transforms.inputs
-    # Beyond the model's inputs each half must keep what its labels are made of, a base row's
-    # padding flag and a takeover row's recorded mask; the regular repack drops both.
+    # Beyond the model's inputs the takeover half must keep its recorded mask, which the regular
+    # repack drops; a base row needs nothing else, it is expert on every step.
     base = TransformedDataset(
         create_torch_dataset(base_config, action_horizon, model_config),
-        [_transforms.RepackTransform({**base_repack.structure, "actions_is_pad": "action_is_pad"})],
+        [_transforms.RepackTransform(base_repack.structure)],
     )
     takeover = create_torch_dataset(
         takeover_config, action_horizon, model_config, offline_mask_acceptance=offline_mask_acceptance
@@ -246,16 +246,16 @@ def create_mixed_dagger_dataset(
     """Base demonstrations and a published real-robot DAgger dataset in a single dataset.
 
     Both halves are read by the regular factory, so episode selection and prompts behave as in
-    training. Each half keeps what its labels are made of through its own repack (see
-    ``create_mixed_takeover_dataset``); the transforms after the repack are shared and applied by
-    ``transform_mixed_takeover_dataset``.
+    training. The DAgger half keeps its recorded mask through its own repack (see
+    ``create_dagger_takeover_dataset``); the base half needs nothing beyond the model's inputs. The
+    transforms after the repack are shared and applied by ``transform_mixed_takeover_dataset``.
     """
     from openpi.training.mask_acceptance import MixedTakeoverDataset
 
     (repack,) = base_config.repack_transforms.inputs
     base = TransformedDataset(
         create_torch_dataset(base_config, action_horizon, model_config),
-        [_transforms.RepackTransform({**repack.structure, "actions_is_pad": "action_is_pad"})],
+        [_transforms.RepackTransform(repack.structure)],
     )
     takeover, repacked = create_dagger_takeover_dataset(base_config, dagger, action_horizon, model_config)
     logging.info(

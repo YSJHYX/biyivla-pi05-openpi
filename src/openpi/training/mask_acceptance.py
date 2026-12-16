@@ -169,13 +169,14 @@ class VerifiedTakeoverDataset:
 
 
 class MixedTakeoverDataset:
-    """Base demonstrations and verified takeover windows side by side, each sample with its own labels.
+    """Base demonstrations and takeover windows side by side, each sample with its own labels.
 
     ``windows`` lists the takeover dataset's indices that become samples: those whose window holds
-    a label, so no element of a batch is spent on nothing. A base row supervises all 17 action
-    dimensions on its real steps. A takeover row supervises only the hand joints its recorded
-    correction labelled; the policy's arm is never a label. ``repeat`` is how many times each
-    takeover window appears in one pass, next to every base window.
+    a label, so no element of a batch is spent on nothing. A base row is expert on all 17 action
+    dimensions on every step of its window, the steps clamped at the episode's end included: what
+    training without labels supervises. A takeover row supervises only the hand joints its recorded
+    correction labelled, on its real steps; the policy's arm is never a label. ``repeat`` is how
+    many times each takeover window appears in one pass, next to every base window.
     """
 
     def __init__(self, base, takeover, windows, repeat=1):
@@ -192,9 +193,8 @@ class MixedTakeoverDataset:
     def __getitem__(self, index):
         if index < len(self.base):
             item = dict(self.base[index])
-            # A clean demonstration is expert on all 17 dimensions, on its real steps.
-            real = ~np.asarray(item.pop("actions_is_pad"), dtype=bool)
-            mask = np.broadcast_to(real[:, None], (len(real), 17)).copy()
+            # A clean demonstration is expert on all 17 dimensions, on every step of its window.
+            mask = np.ones((len(item["actions"]), 17), dtype=bool)
         else:
             item = dict(self.takeover[self.windows[(index - len(self.base)) % len(self.windows)]])
             mask = np.asarray(item.pop("action_mask"), dtype=bool)

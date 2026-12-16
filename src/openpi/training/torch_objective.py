@@ -26,14 +26,17 @@ def stage1_loss(
     if mask.dtype != torch.bool or mask.shape != actions.shape or mask.ndim != 3 or mask.shape[-1] != 32:
         raise ValueError("expected bool[B,H,32] mask")
     if mask[..., 17:].any() or not mask.any():
-        raise ValueError("no valid physical labels or supervised padding")
+        raise ValueError("no labels, or labels beyond the 17 physical action dimensions")
     if noise is None or time is None or noise.shape != actions.shape:
         raise ValueError("fixed noise and time required")
     if not torch.isfinite(actions[mask]).all() or not torch.isfinite(noise).all():
         raise ValueError("nonfinite authorized labels or noise")
-    # A masked record never enters either flow target or x_t. Its model input is
-    # sample-independent fixed noise, never a fabricated expert arm target.
-    safe_actions = torch.where(mask, actions, noise)
+    # A record that is no label never enters the flow target or x_t. Its model input is noise that
+    # does not depend on the sample, never a fabricated expert arm target. The dimensions the model
+    # pads the 17 physical ones up to keep their zeros, in training without labels and at inference.
+    padding = torch.ones_like(mask)
+    padding[..., :17] = False
+    safe_actions = torch.where(mask | padding, actions, noise)
     losses = model(observation, safe_actions, noise=noise, time=time)
     if not isinstance(losses, torch.Tensor) or losses.shape != mask.shape:
         raise ValueError("unreduced [B,H,32] loss required")
