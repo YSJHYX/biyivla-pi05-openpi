@@ -76,14 +76,24 @@ INDEX_J2 = HAND_MAP.software_joint_order.index("index_j2")  # the joint every mo
 # production default and never a fallback: it takes an explicit choice and its own calibration.
 CLOSURE_SOURCES = ("index_flexion", "aperture")
 CLOSURE_EVIDENCE_SCHEMA = "g7-closure-evidence-v1"
-# What every replayed pinch must show of the closure before it may drive a real takeover: the
-# calibrated closure follows the hand's closing (its rank correlation with the thumb-index distance)
-# and reaches both ends of its travel, dwelt at rather than touched once.
+# What every replayed pinch must show of the closure before it may drive a real takeover, each for the
+# closure source the takeover will use (the user's word of 2026-12-21, “修复好 make_closure_evidence.py
+# 的问题”: a record is judged on the source it was made for, not on the other one):
+#   * index_flexion: the calibrated closure follows the hand's closing (its rank correlation with the
+#     thumb-index distance) and reaches both ends of its travel, dwelt at rather than touched once;
+#   * aperture: the thumb tip - index tip distance of the same recording, put through the run's own two
+#     endpoints the way sg100_teleop's g7_pinch_closure does (neutral -> 0, active -> 1, clipped),
+#     reaches both ends and is dwelt at. The distance is the closure there, so there is no second
+#     quantity it could fail to follow: the monotone check belongs to index_flexion alone.
 CLOSURE_EVIDENCE_CHECKS = (
     "closure_follows_the_closing_monotonically",
     "reaches_the_open_end",
     "reaches_the_closed_end",
 )
+CLOSURE_EVIDENCE_CHECKS_OF = {
+    "index_flexion": CLOSURE_EVIDENCE_CHECKS,
+    "aperture": ("reaches_the_open_end", "reaches_the_closed_end"),
+}
 # Where the three numbers below come from. None of them is a validated hardware acceptance standard.
 #   * MIN_SPEARMAN 0.95, END 0.02, DWELL 0.05: engineering candidates, chosen in round 1 (2026-12-16)
 #     by no measurement on the real hand. They say what a replay must show before a takeover may
@@ -104,18 +114,50 @@ def file_digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def closure_evidence_checks(report):
-    """What one replay report (``g7_mode5_replay_check.py``) shows of the closure source: each
-    check is True only on what the report measured. A synthetic replay shows nothing."""
+def _measured(*values):
+    """Whether every value is a finite number the report measured (not a missing one, a bool or a string)."""
+    return not any(
+        not isinstance(value, int | float) or isinstance(value, bool) or not np.isfinite(value) for value in values
+    )
+
+
+def closure_evidence_checks(report, *, closure_source="index_flexion", aperture=None):
+    """What one replay report (``g7_mode5_replay_check.py``) shows of ``closure_source``: each check
+    is True only on what the report measured. A synthetic replay shows nothing.
+
+    ``aperture`` is the run's calibration of the distance, ``{"neutral_mm", "active_mm"}``; the
+    aperture source's travel is put through it, so one recording can be judged for another pair of
+    endpoints without being replayed again.
+    """
+    names = CLOSURE_EVIDENCE_CHECKS_OF[closure_source]
+    nothing = dict.fromkeys(names, False)
+    if report.get("synthetic") is not False:
+        return nothing
+    if closure_source == "aperture":
+        travel = (report.get("travel") or {}).get("aperture_mm") or {}
+        low, p05, p95, high = (travel.get(key) for key in ("min", "p05", "p95", "max"))
+        ends = [None if aperture is None else aperture.get(key) for key in ("neutral_mm", "active_mm")]
+        if not _measured(low, p05, p95, high, *ends):
+            return nothing
+        neutral_mm, active_mm = ends
+        if not 0.0 <= active_mm < neutral_mm:  # not a calibration of the distance
+            return nothing
+
+        def closure(distance_mm):  # g7_pinch_closure's mapping before it clips: neutral -> 0, active -> 1
+            return (neutral_mm - distance_mm) / (neutral_mm - active_mm)
+
+        # The distance falls as the hand closes, so its largest values are the open end of the closure.
+        return {
+            "reaches_the_open_end": closure(high) <= CLOSURE_EVIDENCE_END and closure(p95) <= CLOSURE_EVIDENCE_DWELL,
+            "reaches_the_closed_end": closure(low) >= 1.0 - CLOSURE_EVIDENCE_END
+            and closure(p05) >= 1.0 - CLOSURE_EVIDENCE_DWELL,
+        }
     direction = report.get("direction") or {}
     travel = (report.get("travel") or {}).get("closure_raw") or {}
     spearman = direction.get("spearman_closure_vs_closing")
     low, p05, p95, high = (travel.get(key) for key in ("min", "p05", "p95", "max"))
-    measured = [spearman, low, p05, p95, high]
-    if report.get("synthetic") is not False or any(
-        not isinstance(value, int | float) or isinstance(value, bool) or not np.isfinite(value) for value in measured
-    ):
-        return dict.fromkeys(CLOSURE_EVIDENCE_CHECKS, False)
+    if not _measured(spearman, low, p05, p95, high):
+        return nothing
     return {
         "closure_follows_the_closing_monotonically": spearman >= CLOSURE_EVIDENCE_MIN_SPEARMAN,
         "reaches_the_open_end": low <= CLOSURE_EVIDENCE_END and p05 <= CLOSURE_EVIDENCE_DWELL,
@@ -137,10 +179,12 @@ def load_closure_evidence(path, *, closure_source, calibration, aperture=None):
 
     It is made from replays of recorded pinches through the very chain this run loads
     (``make_closure_evidence.py``, over the reports of ``g7_mode5_replay_check.py``). It counts
-    only for the closure source it was made for and the calibration file it names. Nothing in the
-    record is taken on its word: every replay report is read again, must hash to what the record
-    says, must have been replayed with that calibration, and must show every check; a synthetic
-    self-test is not evidence.
+    only for the closure source it was made for and the calibration it names: the calibration file
+    for index_flexion, the two endpoints for the aperture. Each report is judged on that source.
+    Nothing in the record is taken on its word: every replay report is read again, must hash to what
+    the record says, must have been replayed with that calibration, and must show every check of its
+    source; a synthetic self-test is not evidence. A report named by a relative path is the one next
+    to the record, so the two travel together (``scripts/biyi_real/closure_evidence/``).
     """
     record = json.loads(Path(path).read_text())
     if record.get("schema") != CLOSURE_EVIDENCE_SCHEMA:
@@ -165,10 +209,15 @@ def load_closure_evidence(path, *, closure_source, calibration, aperture=None):
         report_path = take.get("report")
         if not report_path or not take.get("report_sha256"):
             raise ValueError(f"closure evidence {path}: take {take.get('take')!r} names no hashed replay report")
+        report_path = Path(path).parent / report_path  # as given: absolute, or relative to the record
         if file_digest(report_path) != take["report_sha256"]:
             raise ValueError(f"closure evidence {path}: the replay report {report_path} is not the one that was hashed")
         report = json.loads(Path(report_path).read_text())
-        failed = [name for name, check in closure_evidence_checks(report).items() if check is not True]
+        failed = [
+            name
+            for name, check in closure_evidence_checks(report, closure_source=closure_source, aperture=aperture).items()
+            if check is not True
+        ]
         if (
             endpoints is not None
             and [report.get("calibration", {}).get(key) for key in ("neutral_deg", "active_deg")] != endpoints

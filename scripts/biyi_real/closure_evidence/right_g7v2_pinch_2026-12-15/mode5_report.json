@@ -1,0 +1,348 @@
+{
+  "glove_rate_hz": 125.0,
+  "frames_per_tick": 4,
+  "ticks": 1131,
+  "duration_s": 37.7,
+  "calibration": {
+    "neutral_deg": 14.97,
+    "active_deg": 66.26,
+    "source": "shipped AVP file"
+  },
+  "aperture_mm": {
+    "min": 6.9,
+    "max": 121.3
+  },
+  "direction": {
+    "spearman_closure_vs_closing": 0.6947,
+    "spearman_bend_vs_closing": 0.6866,
+    "meaning": "1.0 = closure always rises while the hand closes; negative = inverted",
+    "spearman_model_index_mcp_vs_closing": 0.7133
+  },
+  "against_motion_total": {
+    "closing": 0.487,
+    "opening": 1.23
+  },
+  "closing_segments": [
+    {
+      "t0_s": 1.03,
+      "t1_s": 1.33,
+      "closure_change": 0.0,
+      "aperture_change_mm": -2.8,
+      "against_motion_ticks": 0,
+      "against_motion_total": -0.0,
+      "max_against_step": 0.0
+    },
+    {
+      "t0_s": 2.53,
+      "t1_s": 2.63,
+      "closure_change": 0.0,
+      "aperture_change_mm": -0.8,
+      "against_motion_ticks": 0,
+      "against_motion_total": -0.0,
+      "max_against_step": 0.0
+    },
+    {
+      "t0_s": 6.33,
+      "t1_s": 7.93,
+      "closure_change": 0.343,
+      "aperture_change_mm": -101.9,
+      "against_motion_ticks": 5,
+      "against_motion_total": 0.127,
+      "max_against_step": 0.0325
+    },
+    {
+      "t0_s": 12.77,
+      "t1_s": 15.33,
+      "closure_change": 0.283,
+      "aperture_change_mm": -106.4,
+      "against_motion_ticks": 5,
+      "against_motion_total": 0.125,
+      "max_against_step": 0.0343
+    },
+    {
+      "t0_s": 20.13,
+      "t1_s": 22.37,
+      "closure_change": 0.227,
+      "aperture_change_mm": -105.0,
+      "against_motion_ticks": 3,
+      "against_motion_total": 0.087,
+      "max_against_step": 0.0343
+    },
+    {
+      "t0_s": 26.63,
+      "t1_s": 26.9,
+      "closure_change": 0.0,
+      "aperture_change_mm": -2.6,
+      "against_motion_ticks": 0,
+      "against_motion_total": -0.0,
+      "max_against_step": 0.0
+    },
+    {
+      "t0_s": 27.1,
+      "t1_s": 28.8,
+      "closure_change": 0.256,
+      "aperture_change_mm": -102.3,
+      "against_motion_ticks": 2,
+      "against_motion_total": 0.062,
+      "max_against_step": 0.0347
+    },
+    {
+      "t0_s": 33.03,
+      "t1_s": 34.03,
+      "closure_change": 0.0,
+      "aperture_change_mm": -73.3,
+      "against_motion_ticks": 2,
+      "against_motion_total": 0.086,
+      "max_against_step": 0.0456
+    }
+  ],
+  "opening_segments": [
+    {
+      "t0_s": 0.0,
+      "t1_s": 0.97,
+      "closure_change": -0.153,
+      "aperture_change_mm": 55.4,
+      "against_motion_ticks": 3,
+      "against_motion_total": 0.077,
+      "max_against_step": 0.0286
+    },
+    {
+      "t0_s": 9.77,
+      "t1_s": 11.97,
+      "closure_change": -0.28,
+      "aperture_change_mm": 108.7,
+      "against_motion_ticks": 6,
+      "against_motion_total": 0.208,
+      "max_against_step": 0.0455
+    },
+    {
+      "t0_s": 17.63,
+      "t1_s": 19.83,
+      "closure_change": -0.279,
+      "aperture_change_mm": 107.5,
+      "against_motion_ticks": 6,
+      "against_motion_total": 0.185,
+      "max_against_step": 0.0356
+    },
+    {
+      "t0_s": 24.9,
+      "t1_s": 26.47,
+      "closure_change": -0.216,
+      "aperture_change_mm": 105.5,
+      "against_motion_ticks": 3,
+      "against_motion_total": 0.091,
+      "max_against_step": 0.048
+    },
+    {
+      "t0_s": 31.1,
+      "t1_s": 32.7,
+      "closure_change": -0.267,
+      "aperture_change_mm": 99.7,
+      "against_motion_ticks": 4,
+      "against_motion_total": 0.111,
+      "max_against_step": 0.0331
+    },
+    {
+      "t0_s": 34.07,
+      "t1_s": 34.4,
+      "closure_change": 0.558,
+      "aperture_change_mm": 12.4,
+      "against_motion_ticks": 9,
+      "against_motion_total": 0.558,
+      "max_against_step": 0.0919
+    }
+  ],
+  "static_segments": [
+    {
+      "t0_s": 1.77,
+      "t1_s": 2.53,
+      "aperture_mean_mm": 115.5,
+      "closure_mean": 0.0,
+      "closure_peak_to_peak": 0.0,
+      "bend_peak_to_peak_deg": 1.364
+    },
+    {
+      "t0_s": 2.63,
+      "t1_s": 6.33,
+      "aperture_mean_mm": 112.4,
+      "closure_mean": 0.0,
+      "closure_peak_to_peak": 0.0,
+      "bend_peak_to_peak_deg": 2.553
+    },
+    {
+      "t0_s": 7.93,
+      "t1_s": 9.77,
+      "aperture_mean_mm": 7.3,
+      "closure_mean": 0.299,
+      "closure_peak_to_peak": 0.023,
+      "bend_peak_to_peak_deg": 1.816
+    },
+    {
+      "t0_s": 11.97,
+      "t1_s": 12.77,
+      "aperture_mean_mm": 116.3,
+      "closure_mean": 0.016,
+      "closure_peak_to_peak": 0.0,
+      "bend_peak_to_peak_deg": 0.773
+    },
+    {
+      "t0_s": 15.33,
+      "t1_s": 17.63,
+      "aperture_mean_mm": 8.2,
+      "closure_mean": 0.297,
+      "closure_peak_to_peak": 0.02,
+      "bend_peak_to_peak_deg": 1.453
+    },
+    {
+      "t0_s": 22.37,
+      "t1_s": 24.9,
+      "aperture_mean_mm": 9.6,
+      "closure_mean": 0.227,
+      "closure_peak_to_peak": 0.0,
+      "bend_peak_to_peak_deg": 0.273
+    },
+    {
+      "t0_s": 28.8,
+      "t1_s": 31.1,
+      "aperture_mean_mm": 8.7,
+      "closure_mean": 0.267,
+      "closure_peak_to_peak": 0.0,
+      "bend_peak_to_peak_deg": 0.908
+    },
+    {
+      "t0_s": 34.4,
+      "t1_s": 37.7,
+      "aperture_mean_mm": 48.3,
+      "closure_mean": 0.687,
+      "closure_peak_to_peak": 0.0249,
+      "bend_peak_to_peak_deg": 0.48
+    }
+  ],
+  "hysteresis": [
+    {
+      "aperture_mm": 18.7,
+      "closing": 0.289,
+      "opening": 0.306,
+      "closing_minus_opening": -0.017
+    },
+    {
+      "aperture_mm": 39.9,
+      "closing": 0.289,
+      "opening": 0.42,
+      "closing_minus_opening": -0.131
+    },
+    {
+      "aperture_mm": 61.1,
+      "closing": 0.181,
+      "opening": 0.326,
+      "closing_minus_opening": -0.144
+    },
+    {
+      "aperture_mm": 82.3,
+      "closing": 0.028,
+      "opening": 0.18,
+      "closing_minus_opening": -0.152
+    },
+    {
+      "aperture_mm": 103.5,
+      "closing": 0.006,
+      "opening": 0.015,
+      "closing_minus_opening": -0.01
+    }
+  ],
+  "latch_hold_on_opening": [],
+  "ticks_unsaturated": 710,
+  "travel": {
+    "bend_deg": {
+      "min": 0.4,
+      "median": 26.64,
+      "max": 50.98
+    },
+    "closure_raw": {
+      "min": 0.0,
+      "p05": 0.0,
+      "p95": 0.696,
+      "max": 0.702
+    },
+    "aperture_mm": {
+      "min": 6.9,
+      "p05": 7.77,
+      "p95": 115.82,
+      "max": 121.26
+    },
+    "fraction_clipped_at_zero": 0.365,
+    "fraction_clipped_at_one": 0.0,
+    "index_j2_deg": {
+      "min": 0.0,
+      "max": 58.14,
+      "full_travel": 84.59
+    },
+    "thumb_j2_deg": {
+      "min": -114.59,
+      "max": -56.45,
+      "full_range": [
+        -114.59,
+        -30.0
+      ]
+    }
+  },
+  "latch_events": [],
+  "conditioner": {
+    "median_window": 5,
+    "latch_engage": 0.85,
+    "latch_release": 0.4,
+    "deadband": 0.02,
+    "rms_raw_vs_conditioned": 0.0268,
+    "fraction_unchanged": 0.278
+  },
+  "model_index_mcp_deg": {
+    "min": -11.93,
+    "max": 49.09
+  },
+  "frames": {
+    "total": 4526,
+    "dropped_non_finite": 9,
+    "ik_status_nonzero": 9,
+    "missing_samples": 0,
+    "quality_columns": [
+      "thumb_valid",
+      "thumb_confidence",
+      "thumb_interference",
+      "index_valid",
+      "index_confidence",
+      "index_interference",
+      "thumb_imu_valid",
+      "index_imu_valid"
+    ]
+  },
+  "source": "right_g7v2_pinch_2026-12-15/replay.csv",
+  "synthetic": false,
+  "output": "right_g7v2_pinch_2026-12-15/mode5_check",
+  "poses": {
+    "open_hand": {
+      "label": "hand open, still",
+      "ticks": 201,
+      "closure_raw": 0.0,
+      "closure": 0.0,
+      "index_j2_deg": 0.0,
+      "thumb_j2_deg": -114.6
+    },
+    "pinch_held_tight": {
+      "label": "pinch held tight, still",
+      "ticks": 269,
+      "closure_raw": 0.27,
+      "closure": 0.267,
+      "index_j2_deg": 22.6,
+      "thumb_j2_deg": -92.0
+    },
+    "pinch_approach": {
+      "label": "pinch approach or release",
+      "ticks": 163,
+      "closure_raw": 0.313,
+      "closure": 0.319,
+      "index_j2_deg": 26.9,
+      "thumb_j2_deg": -87.6
+    },
+    "latch_engaged_ticks": 0
+  }
+}

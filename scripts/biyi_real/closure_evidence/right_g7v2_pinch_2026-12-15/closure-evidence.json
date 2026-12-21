@@ -1,0 +1,21 @@
+{
+  "schema": "g7-closure-evidence-v1",
+  "closure_source": "aperture",
+  "takes": [
+    {
+      "take": "pinch-1",
+      "report": "mode5_report.json",
+      "report_sha256": "5e14fd1b405ce8b0c149ccdb3e80818ef3a49ae7867032dc19a942d3f4254931",
+      "synthetic": false,
+      "checks": {
+        "reaches_the_open_end": true,
+        "reaches_the_closed_end": true
+      }
+    }
+  ],
+  "made_by": "make_closure_evidence.py",
+  "aperture": {
+    "neutral_mm": 108.57,
+    "active_mm": 8.51
+  }
+}

@@ -75,7 +75,20 @@ bash scripts/biyi_web/run.sh \
   --dagger-mode 5
 ```
 
-`--dagger-live` 必须带 `--glove-port`（真机 runner 要求它与 SG100 的口不是同一个）。`--closure-evidence` 是 `make_closure_evidence.py` 写的闭合量标定证据记录（`g7-closure-evidence-v1`），控制台原样转给真机 runner，没有它接管不会开始；该工具不在本仓和 AVP 仓里。起始抓握模式三处任选其一：启动时的 `--dagger-mode {1,2,3,5,6}`（5 是电机任务的捏取；它是控制台级配置，优先于页面为本次任务选的模式）、页面的“G7 接管起始模式”，或 `--policy-grasp-mode`（经策略服务转给真机客户端）；三处都没有时真机客户端不会被启动，并提示先选模式。闭合量默认取校准后的食指弯曲（`index_flexion`）；要用拇指尖–食指尖距离时显式写 `--closure-source aperture`，并同时给出 `--aperture-neutral-mm <张开>` 与 `--aperture-active-mm <捏紧>`，这两个参数在默认来源下是错误。可选项：`--glove-sdk-dir`（默认 `$G7_SDK_DIR` 或 `~/G7_sdk_1.2.8.7_linux_x86_64`）、`--dagger-raw-dir`（默认仓库根下的 `data/g7_dagger`）。之后照常启动模型、相机、真机客户端并使能；每次启动真机客户端都会在录制目录下新建一个 0700 私有目录，真机 runner 以 --g7-dagger 打开手套并在该目录里建私有 Unix 套接字，协议 g7-dagger-live-v1（runner 一侧的完整参数见 `scripts/biyi_real/README.md` 的“G7 手部接管”）。控制台客户端只接受这一种协议，模拟客户端只接受 g7-dagger-sim-v1，互相连不上。--g7-dagger 下 hand hold 强制关闭。
+`--dagger-live` 必须带 `--glove-port`（真机 runner 要求它与 SG100 的口不是同一个）。`--closure-evidence` 是 `scripts/biyi_real/make_closure_evidence.py` 写的闭合量标定证据记录（`g7-closure-evidence-v1`），控制台原样转给真机 runner，没有它接管不会开始。仓里带着一份：`scripts/biyi_real/closure_evidence/right_g7v2_pinch_2026-12-15/closure-evidence.json`（右手 G7，`aperture` 来源，端点 108.57 / 8.51 mm，拉取后直接可用；给另一只手套生成一份的做法见该目录的 README）。用它启动控制台（在仓库根目录；替换手套串口）：
+
+```bash
+bash scripts/biyi_web/run.sh \
+  --dagger-live \
+  --glove-port <G7_SERIAL_PORT> \
+  --closure-source aperture \
+  --aperture-neutral-mm 108.57 \
+  --aperture-active-mm 8.51 \
+  --closure-evidence scripts/biyi_real/closure_evidence/right_g7v2_pinch_2026-12-15/closure-evidence.json \
+  --dagger-mode 5
+```
+
+记录按闭合来源判定（2026-12-21 按你的要求改正；此前两种来源都按食指弯曲那一路判定，现有的真实录制因此生成不了任何记录）：`index_flexion` 的记录看回放报告里食指弯曲闭合量的三项检查，`aperture` 的记录看同一录制里拇指尖–食指尖距离经过本次两个端点映射后的行程（两端都要到达并停留）。2026-12-15 的真实录制（take_01）只能生成 `aperture` 的记录：食指弯曲闭合量最高到 0.70，到不了闭合端。起始抓握模式三处任选其一：启动时的 `--dagger-mode {1,2,3,5,6}`（5 是电机任务的捏取；它是控制台级配置，优先于页面为本次任务选的模式）、页面的“G7 接管起始模式”，或 `--policy-grasp-mode`（经策略服务转给真机客户端）；三处都没有时真机客户端不会被启动，并提示先选模式。闭合量默认取校准后的食指弯曲（`index_flexion`）；要用拇指尖–食指尖距离时显式写 `--closure-source aperture`，并同时给出 `--aperture-neutral-mm <张开>` 与 `--aperture-active-mm <捏紧>`，这两个参数在默认来源下是错误。可选项：`--glove-sdk-dir`（默认 `$G7_SDK_DIR` 或 `~/G7_sdk_1.2.8.7_linux_x86_64`）、`--dagger-raw-dir`（默认仓库根下的 `data/g7_dagger`）。之后照常启动模型、相机、真机客户端并使能；每次启动真机客户端都会在录制目录下新建一个 0700 私有目录，真机 runner 以 --g7-dagger 打开手套并在该目录里建私有 Unix 套接字，协议 g7-dagger-live-v1（runner 一侧的完整参数见 `scripts/biyi_real/README.md` 的“G7 手部接管”）。控制台客户端只接受这一种协议，模拟客户端只接受 g7-dagger-sim-v1，互相连不上。--g7-dagger 下 hand hold 强制关闭。
 
 操作：真机客户端使能并稳定后，面板显示“实物 · 手套闭合量 …（指尖 … mm）· 手爪闭合量 …”，点“接管”即从策略手里接过 SG100，之后与模拟流程相同（模式键、done、回初始位后按 2、确认后结束）。结束后手保持在最后姿态，策略继续控制臂，直到点“停止执行”；停止会先关闭录制再让真机客户端按 Ctrl-C 流程退出。一次真机运行只能接管一次。急停按钮走原有真机急停，再把 runner 锁存。
 

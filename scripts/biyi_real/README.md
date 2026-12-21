@@ -139,9 +139,18 @@ cd /home/khan/biyivla-pi05-openpi
 闭合量默认取校准后的食指弯曲（`index_flexion`）。要用拇指尖–食指尖距离时显式写
 `--closure-source aperture`，并同时给出 `--aperture-neutral-mm <张开>` 与
 `--aperture-active-mm <捏紧>`；这两个参数在默认来源下是错误。`--closure-evidence` 是
-`make_closure_evidence.py` 写的记录（`g7-closure-evidence-v1`），由这只手的真实捏合
-录制的回放报告生成，运行时逐份重新核对，合成自检报告不算证据；该工具不在本仓和
-AVP 仓里。手套 SDK 目录默认取 `$G7_SDK_DIR` 或 `~/G7_sdk_1.2.8.7_linux_x86_64`，可用
+`scripts/biyi_real/make_closure_evidence.py` 写的记录（`g7-closure-evidence-v1`），由这只手的
+真实捏合录制的回放报告（`scripts/biyi_real/g7_mode5_replay_check.py`）生成，运行时逐份重新核对，
+合成自检报告不算证据。记录按闭合来源判定（2026-12-21，按你的要求改正；此前两种来源都按食指弯曲
+那一路判定）：`index_flexion` 的记录要求回放报告里的食指弯曲闭合量随闭合单调、到达两端并停留；
+`aperture` 的记录要求同一录制里的拇指尖–食指尖距离经过本次两个端点映射后到达两端并停留。
+2026-12-15 的真实录制（take_01）在后一项上通过、在前一项上不通过（食指弯曲闭合量最高到 0.70），
+所以现有的真实录制只能生成 `aperture` 的记录。记录以相对路径引用同目录下的回放报告，两者一起走；
+仓里带着这样一份：`scripts/biyi_real/closure_evidence/right_g7v2_pinch_2026-12-15/`（右手 G7，
+端点 108.57 / 8.51 mm，拉取后直接可用；给另一只手套生成一份的做法见该目录的 README）。上面
+命令里对应的三项是 `--closure-source aperture --aperture-neutral-mm 108.57 --aperture-active-mm 8.51`
+和 `--closure-evidence scripts/biyi_real/closure_evidence/right_g7v2_pinch_2026-12-15/closure-evidence.json`。
+手套 SDK 目录默认取 `$G7_SDK_DIR` 或 `~/G7_sdk_1.2.8.7_linux_x86_64`，可用
 `--glove-sdk-dir` 指定。`--g7-dagger` 下手部保持强制关闭。
 
 实际使用时不手动拼这条命令：控制台以 `--dagger-live` 启动后，每次启动真机客户端都会
