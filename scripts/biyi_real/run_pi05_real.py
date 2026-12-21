@@ -109,23 +109,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help="Stop after N 30 Hz ticks; 0 runs until Ctrl-C",
     )
-    parser.add_argument("--no-station-lock", action="store_true",
-                        help="Run without the station motion interlock (the station owner's choice: nothing then "
-                             "checks for another sender, a reboot or a released hand)")
+    parser.add_argument(
+        "--no-station-lock",
+        action="store_true",
+        help="Run without the station motion interlock (the station owner's choice: nothing then "
+        "checks for another sender, a reboot or a released hand)",
+    )
     # Live G7 hand takeover. Described here so that parsing never needs the AVP-SG100 package;
     # scripts/biyi_real/g7_dagger.py, loaded only when --g7-dagger is given, checks them.
     group = parser.add_argument_group("live G7 hand takeover", "Off unless --g7-dagger is given")
-    group.add_argument("--g7-dagger", action="store_true",
-                       help="Let a G7 glove take over the SG100 hand from the console and record the episode")
+    group.add_argument(
+        "--g7-dagger",
+        action="store_true",
+        help="Let a G7 glove take over the SG100 hand from the console and record the episode",
+    )
     group.add_argument("--glove-port", help="G7 serial port, separate from --hand-port")
-    group.add_argument("--glove-sdk-dir", type=Path,
-                       default=Path(os.environ.get("G7_SDK_DIR", str(Path.home() / "G7_sdk_1.2.8.7_linux_x86_64"))),
-                       help="G7 SDK directory (default: $G7_SDK_DIR or ~/G7_sdk_1.2.8.7_linux_x86_64)")
+    group.add_argument(
+        "--glove-sdk-dir",
+        type=Path,
+        default=Path(os.environ.get("G7_SDK_DIR", str(Path.home() / "G7_sdk_1.2.8.7_linux_x86_64"))),
+        help="G7 SDK directory (default: $G7_SDK_DIR or ~/G7_sdk_1.2.8.7_linux_x86_64)",
+    )
     group.add_argument("--glove-baudrate", type=int, default=921600)
     group.add_argument("--aperture-neutral-mm", type=float, help="Thumb tip - index tip distance of the open hand")
     group.add_argument("--aperture-active-mm", type=float, help="The same for the pinched hand")
-    group.add_argument("--dagger-mode", choices=DAGGER_MODE_KEYS, default="5",
-                       help="Grasp mode the hand is taken over in (default 5, PINCH)")
+    group.add_argument(
+        "--dagger-mode",
+        choices=DAGGER_MODE_KEYS,
+        default="5",
+        help="Grasp mode the hand is taken over in (default 5, PINCH)",
+    )
     group.add_argument("--dagger-socket", type=Path, help="Private Unix socket for the console; must not exist")
     group.add_argument("--dagger-raw", type=Path, help="Directory the takeover episodes are recorded under")
     return parser
@@ -486,8 +499,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         from sg100_teleop.control.station_authority import waive_station_lock
 
         waive_station_lock()
-        print("[STATION] motion interlock waived by --no-station-lock: nothing checks for another "
-              "sender, a reboot or a released hand in this run", flush=True)
+        print(
+            "[STATION] motion interlock waived by --no-station-lock: nothing checks for another "
+            "sender, a reboot or a released hand in this run",
+            flush=True,
+        )
     if args.g7_dagger and args.hand_hold:
         # The hold would overwrite the takeover's hand target after the session chose it.
         args.hand_hold = False
@@ -643,10 +659,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             from scripts.biyi_real import g7_dagger
 
             measured = arm_backend.joint_state()
-            home_arm = (np.asarray(measured.q_rad, dtype=np.float64) if measured is not None and measured.valid
-                        else np.asarray(REAL_STARTUP_ARM_Q_RAD, dtype=np.float64))
-            dagger = g7_dagger.start(args, hand_backend=hand_backend, hand_sdk_user=hand_state_proxy,
-                                     home_arm=home_arm)
+            home_arm = (
+                np.asarray(measured.q_rad, dtype=np.float64)
+                if measured is not None and measured.valid
+                else np.asarray(REAL_STARTUP_ARM_Q_RAD, dtype=np.float64)
+            )
+            dagger = g7_dagger.start(args, hand_backend=hand_backend, hand_sdk_user=hand_state_proxy, home_arm=home_arm)
 
         initial_observation, hand_source = _make_observation(
             arm_backend=arm_backend,
@@ -732,7 +750,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             # Recording, socket and glove go first, while the hand still holds its last command.
             try:
                 dagger.close()
-            except Exception as exc:  # noqa: BLE001 - cleanup continues to the devices
+            except Exception as exc:
                 print(f"[G7-DAGGER] close failed: {exc}", flush=True)
         if chunk_buffer is not None:
             chunk_buffer.discard()

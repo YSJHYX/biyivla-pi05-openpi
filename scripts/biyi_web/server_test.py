@@ -691,7 +691,8 @@ def test_evaluation_during_handoff_preserves_station_owner(http_app, tmp_path, m
         )
         with urlopen(request) as response:
             assert json.load(response)["record"]["task_success"]
-        assert app.handoff == "recovery_required" and record.read_bytes() == before
+        assert app.handoff == "recovery_required"
+        assert record.read_bytes() == before
         owner.check()
         with pytest.raises(BlockingIOError):
             authority.StationLease(station, "inference")

@@ -25,8 +25,17 @@ ARM_COMMAND_MAX_AGE_NS = 100_000_000  # RAW max_arm_command_age_ns
 
 
 class OfflineDagger:
-    def __init__(self, session, feedback_provider, directory, *, live=False, sdk_user_range_rad=None,
-                 language_instruction="", dataset_hz=None):
+    def __init__(
+        self,
+        session,
+        feedback_provider,
+        directory,
+        *,
+        live=False,
+        sdk_user_range_rad=None,
+        language_instruction="",
+        dataset_hz=None,
+    ):
         self.session = session
         self.feedback_provider = feedback_provider
         self.directory = Path(directory)
@@ -92,8 +101,10 @@ class OfflineDagger:
         if policy_state.shape != (17,) or not np.isfinite(policy_state).all():
             raise RuntimeError("policy observation must be finite 17D")
         # The row is labelled with what the policy saw, so it has to be this tick's state.
-        if not (np.allclose(policy_state[:6], feedback.state[:6], atol=1e-6, rtol=0)
-                and np.allclose(policy_state[6:], self.to_checkpoint(feedback.state[6:]), atol=1e-6, rtol=0)):
+        if not (
+            np.allclose(policy_state[:6], feedback.state[:6], atol=1e-6, rtol=0)
+            and np.allclose(policy_state[6:], self.to_checkpoint(feedback.state[6:]), atol=1e-6, rtol=0)
+        ):
             raise RuntimeError("policy observation differs from the session state")
         submitted = canonical.copy()
         submitted[6:] = self.to_checkpoint(canonical[6:])
@@ -108,13 +119,20 @@ class OfflineDagger:
         for event in events:
             tick = int(event.command_bundle_id)
             if self.first_tick <= tick <= self.last_tick:
-                self.arm_file.write(json.dumps(dict(
-                    tick=tick, command_sequence=int(event.command_sequence),
-                    sent_monotonic_ns=int(event.sent_monotonic_ns),
-                    source_timestamp_ns=int(event.source_timestamp_ns),
-                    target_sequence=int(event.target_sequence),
-                    q_rad=np.asarray(event.q_rad, dtype=np.float64).tolist(),
-                    limiter_input_q_rad=np.asarray(event.limiter_input_q_rad, dtype=np.float64).tolist())) + "\n")
+                self.arm_file.write(
+                    json.dumps(
+                        {
+                            "tick": tick,
+                            "command_sequence": int(event.command_sequence),
+                            "sent_monotonic_ns": int(event.sent_monotonic_ns),
+                            "source_timestamp_ns": int(event.source_timestamp_ns),
+                            "target_sequence": int(event.target_sequence),
+                            "q_rad": np.asarray(event.q_rad, dtype=np.float64).tolist(),
+                            "limiter_input_q_rad": np.asarray(event.limiter_input_q_rad, dtype=np.float64).tolist(),
+                        }
+                    )
+                    + "\n"
+                )
         self.arm_file.flush()
         if self.closed and self.last_tick is not None and latest >= self.last_tick:
             # Rows are complete and the last recorded tick has its send report.

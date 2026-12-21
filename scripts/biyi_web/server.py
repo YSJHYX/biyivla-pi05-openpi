@@ -628,11 +628,16 @@ class ControlApp:
         self.log("system", f"G7 手部接管已随真机客户端启用；录制目录 {private}")
         arguments = [
             "--g7-dagger",
-            "--glove-port", str(settings.glove_port),
-            "--aperture-neutral-mm", str(settings.aperture_neutral_mm),
-            "--aperture-active-mm", str(settings.aperture_active_mm),
-            "--dagger-socket", str(private / "runner.sock"),
-            "--dagger-raw", str(private / "episodes"),
+            "--glove-port",
+            str(settings.glove_port),
+            "--aperture-neutral-mm",
+            str(settings.aperture_neutral_mm),
+            "--aperture-active-mm",
+            str(settings.aperture_active_mm),
+            "--dagger-socket",
+            str(private / "runner.sock"),
+            "--dagger-raw",
+            str(private / "episodes"),
         ]
         if settings.glove_sdk_dir is not None:
             arguments += ["--glove-sdk-dir", str(settings.glove_sdk_dir)]
@@ -1042,16 +1047,23 @@ def main() -> None:
     parser.add_argument("--avp-root", type=Path, default=Settings.avp_root)
     parser.add_argument("--emergency-snapshot-dir", type=Path, default=DEFAULT_SNAPSHOT_DIR)
     parser.add_argument("--dagger-sim-socket", type=Path, help="仅离线 G7 模拟 IPC，禁止实物执行")
-    parser.add_argument("--dagger-live", action="store_true",
-                        help="在真机客户端里启用 G7 手部接管并录制（实物执行；需同时给出手套串口和指尖距离标定）")
+    parser.add_argument(
+        "--dagger-live",
+        action="store_true",
+        help="在真机客户端里启用 G7 手部接管并录制（实物执行；需同时给出手套串口和指尖距离标定）",
+    )
     parser.add_argument("--glove-port", help="--dagger-live 用的 G7 串口")
-    parser.add_argument("--glove-sdk-dir", type=Path,
-                        help="G7 SDK 目录（默认 $G7_SDK_DIR 或 ~/G7_sdk_1.2.8.7_linux_x86_64）")
+    parser.add_argument(
+        "--glove-sdk-dir", type=Path, help="G7 SDK 目录（默认 $G7_SDK_DIR 或 ~/G7_sdk_1.2.8.7_linux_x86_64）"
+    )
     parser.add_argument("--aperture-neutral-mm", type=float, help="张开手的拇指尖–食指尖距离")
     parser.add_argument("--aperture-active-mm", type=float, help="捏紧时的拇指尖–食指尖距离")
     parser.add_argument("--dagger-raw-dir", type=Path, default=Settings.dagger_raw_dir, help="接管录制目录")
-    parser.add_argument("--no-station-lock", action="store_true",
-                        help="真机客户端不取工位运动锁（工位负责人的选择：此后不再检查是否有其他发送方、是否重启、手是否已停）")
+    parser.add_argument(
+        "--no-station-lock",
+        action="store_true",
+        help="真机客户端不取工位运动锁（工位负责人的选择：此后不再检查是否有其他发送方、是否重启、手是否已停）",
+    )
     parser.add_argument("--evaluation-dir", type=Path, default=Settings.evaluation_dir)
     parser.add_argument("--g05-root", type=Path, default=REPO_ROOT.parent / "TestVLA")
     parser.add_argument("--g05-checkpoint-root", type=Path, default=None)
@@ -1066,12 +1078,13 @@ def main() -> None:
             parser.error(f"Python 环境不存在：{executable}")
     if args.dagger_live and args.dagger_sim_socket:
         parser.error("--dagger-live 与 --dagger-sim-socket 不能同时使用")
-    if args.dagger_live and not (args.glove_port and args.aperture_neutral_mm is not None
-                                 and args.aperture_active_mm is not None):
+    if args.dagger_live and not (
+        args.glove_port and args.aperture_neutral_mm is not None and args.aperture_active_mm is not None
+    ):
         parser.error("--dagger-live 需要同时给出 --glove-port、--aperture-neutral-mm 和 --aperture-active-mm")
     if args.aperture_neutral_mm is not None and not (
-            args.aperture_active_mm is not None
-            and 0.0 <= args.aperture_active_mm < args.aperture_neutral_mm):
+        args.aperture_active_mm is not None and 0.0 <= args.aperture_active_mm < args.aperture_neutral_mm
+    ):
         parser.error("指尖距离标定需要 0 <= active < neutral，单位毫米")
     app = ControlApp(Settings(**vars(args)))
     server = ControlServer((args.host, args.port), app)

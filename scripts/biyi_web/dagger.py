@@ -11,7 +11,6 @@ import socket
 import stat
 import time
 
-
 PROTOCOLS = {
     False: ("g7-dagger-sim-v1", True, "G7 simulation"),
     True: ("g7-dagger-live-v1", False, "live G7"),

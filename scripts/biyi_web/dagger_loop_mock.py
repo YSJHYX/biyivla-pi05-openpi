@@ -98,9 +98,7 @@ class LoopRunner(Runner):
     def committed(self, result, arm, *, tick, arm_publish_stamp, arm_events=None):
         try:
             if self.hook and self.hook.pending is not None:
-                self.hook.committed(
-                    result, arm, tick=tick, arm_publish_stamp=arm_publish_stamp, arm_events=arm_events
-                )
+                self.hook.committed(result, arm, tick=tick, arm_publish_stamp=arm_publish_stamp, arm_events=arm_events)
                 self.feedback.mode = self.session.shape.mode
                 if self.session.phase == "finished":
                     self.hook.finish()  # the arm sidecar stays open for the last tick's send report

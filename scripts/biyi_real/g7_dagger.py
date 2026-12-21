@@ -22,6 +22,7 @@ running meanwhile. A takeover that did not finish is not archived.
 
 from __future__ import annotations
 
+import contextlib
 import os
 from pathlib import Path
 import secrets
@@ -30,10 +31,11 @@ import threading
 import time
 
 import numpy as np
-from sg100_teleop.control.g7_intervention import MODE_KEYS, Feedback
-from sg100_teleop.control.grasp_mode import PINCH_J2_TRAVEL_RAD
+from sg100_teleop.control.g7_intervention import MODE_KEYS
+from sg100_teleop.control.g7_intervention import Feedback
 from sg100_teleop.control.g7_web_sim import Handler
 from sg100_teleop.control.g7_web_sim import Runner
+from sg100_teleop.control.grasp_mode import PINCH_J2_TRAVEL_RAD
 from sg100_teleop.robot.sg100_driver import SG100HardwareMap
 
 from scripts.biyi_real.offline_dagger import OfflineDagger
@@ -59,8 +61,10 @@ def validate_arguments(args) -> None:
         raise ValueError("--g7-dagger requires --glove-port")
     if args.aperture_neutral_mm is None or args.aperture_active_mm is None:
         raise ValueError("--g7-dagger requires both --aperture-neutral-mm and --aperture-active-mm")
-    if not (np.isfinite([args.aperture_neutral_mm, args.aperture_active_mm]).all()
-            and 0.0 <= args.aperture_active_mm < args.aperture_neutral_mm):
+    if not (
+        np.isfinite([args.aperture_neutral_mm, args.aperture_active_mm]).all()
+        and 0.0 <= args.aperture_active_mm < args.aperture_neutral_mm
+    ):
         raise ValueError("aperture calibration needs 0 <= active < neutral, in millimetres")
     if args.dagger_socket is None or args.dagger_raw is None:
         raise ValueError("--g7-dagger requires --dagger-socket and --dagger-raw")
@@ -72,21 +76,28 @@ def build_glove(args, *, timeout_s=0.1):
     """The chain the rehearsal tool validated on hardware: live G7 frames and the tip-distance closure."""
     from sg100_teleop.calibration.io import load_calibration
     from sg100_teleop.control.joint_command_filter import JointCommandFilter
-    from sg100_teleop.retargeting.sg100_retargeter import DEFAULT_SEMANTICS_PATH, SG100Retargeter
+    from sg100_teleop.retargeting.sg100_retargeter import DEFAULT_SEMANTICS_PATH
+    from sg100_teleop.retargeting.sg100_retargeter import SG100Retargeter
     from sg100_teleop.run_hand_teleop import DEFAULT_CALIBRATION
     from sg100_teleop.tracking.avp_adapter import AVPHandAdapter
-    from sg100_teleop.tracking.g7_pinch_closure import ApertureClosureController, G7PinchClosure
+    from sg100_teleop.tracking.g7_pinch_closure import ApertureClosureController
+    from sg100_teleop.tracking.g7_pinch_closure import G7PinchClosure
     from sg100_teleop.tracking.g7_source import G7HandSource
 
     controller = ApertureClosureController(
-        AVPHandAdapter(load_calibration(DEFAULT_CALIBRATION)), SG100Retargeter(DEFAULT_SEMANTICS_PATH),
+        AVPHandAdapter(load_calibration(DEFAULT_CALIBRATION)),
+        SG100Retargeter(DEFAULT_SEMANTICS_PATH),
         JointCommandFilter(11),
-        closure=G7PinchClosure(neutral_m=args.aperture_neutral_mm / 1000.0,
-                               active_m=args.aperture_active_mm / 1000.0),
+        closure=G7PinchClosure(neutral_m=args.aperture_neutral_mm / 1000.0, active_m=args.aperture_active_mm / 1000.0),
         timeout_s=timeout_s,
     )
-    source = G7HandSource(args.glove_sdk_dir, args.glove_port, baud=args.glove_baudrate,
-                          max_frame_age_s=timeout_s, connection_timeout=CONNECTION_TIMEOUT_S)
+    source = G7HandSource(
+        args.glove_sdk_dir,
+        args.glove_port,
+        baud=args.glove_baudrate,
+        max_frame_age_s=timeout_s,
+        connection_timeout=CONNECTION_TIMEOUT_S,
+    )
     return source, controller
 
 
@@ -95,11 +106,24 @@ class LiveDaggerRunner(Runner):
 
     live = True
 
-    def __init__(self, raw, *, source, controller, home_arm, hand_sdk_user, sdk_user_range_rad, mode="5",
-                 language_instruction="", dataset_hz=None):
+    def __init__(
+        self,
+        raw,
+        *,
+        source,
+        controller,
+        home_arm,
+        hand_sdk_user,
+        sdk_user_range_rad,
+        mode="5",
+        language_instruction="",
+        dataset_hz=None,
+    ):
         super().__init__(raw, start_thread=False, source=source, controller=controller, home=home_arm)
         hand = HAND_MAP.actual_to_canonical(np.asarray(hand_sdk_user, dtype=np.float64))
-        self.feedback = Feedback(0, np.r_[self.home, hand], hand.copy(), MODE_KEYS[mode], True, True)
+        self.feedback = Feedback(
+            0, np.r_[self.home, hand], hand.copy(), MODE_KEYS[mode], canonical_valid=True, healthy=True
+        )
         self.sdk_user_range_rad = sdk_user_range_rad
         self.language_instruction, self.dataset_hz = str(language_instruction), dataset_hz
         self.hook = None
@@ -116,16 +140,22 @@ class LiveDaggerRunner(Runner):
         now = time.monotonic_ns()
         aperture = getattr(self.controller, "last_aperture_m", None)
         closure = getattr(self.controller, "index_flexion", None)
-        return dict(fresh=bool(self.controller.fresh(now)),
-                    closure=None if closure is None else float(closure),
-                    aperture_mm=None if aperture is None else aperture * 1000.0)
+        return {
+            "fresh": bool(self.controller.fresh(now)),
+            "closure": None if closure is None else float(closure),
+            "aperture_mm": None if aperture is None else aperture * 1000.0,
+        }
 
     def snapshot(self):
         # Nothing here builds a grasp controller: a status request may land between two ticks.
         result = super().snapshot()
         glove = self.glove_status()
         result.update(
-            protocol=PROTOCOL, simulation=False, live_ready=True, at_home=self.at_home, glove=glove,
+            protocol=PROTOCOL,
+            simulation=False,
+            live_ready=True,
+            at_home=self.at_home,
+            glove=glove,
             hand_closure=float(self.feedback.effective_hand[INDEX_J2] / PINCH_J2_TRAVEL_RAD),
             refused=self.refused,
             raw_episode=None if self.raw_episode is None else str(self.raw_episode),
@@ -140,10 +170,15 @@ class LiveDaggerRunner(Runner):
             if message.get("op") == "start":
                 try:
                     # Readiness and session activation occur under the same lock.
-                    self.hook = OfflineDagger(self.session, lambda now: self.feedback, self.episode, live=True,
-                                              sdk_user_range_rad=self.sdk_user_range_rad,
-                                              language_instruction=self.language_instruction,
-                                              dataset_hz=self.dataset_hz)
+                    self.hook = OfflineDagger(
+                        self.session,
+                        lambda now: self.feedback,
+                        self.episode,
+                        live=True,
+                        sdk_user_range_rad=self.sdk_user_range_rad,
+                        language_instruction=self.language_instruction,
+                        dataset_hz=self.dataset_hz,
+                    )
                     self.refused = None
                     self.raw_episode, self.raw_error = None, None
                     self.archiving, self.archive_thread = False, None
@@ -156,8 +191,14 @@ class LiveDaggerRunner(Runner):
     def _archive(self):
         """Write the finished takeover as a RAW v4 episode once nothing will be appended to it."""
         hook = self.hook
-        if (self.archiving or hook is None or self.session is None or self.session.phase != "finished"
-                or not hook.closed or hook.arm_file is not None):
+        if (
+            self.archiving
+            or hook is None
+            or self.session is None
+            or self.session.phase != "finished"
+            or not hook.closed
+            or hook.arm_file is not None
+        ):
             return
         self.archiving = True
         directory, raw_root = hook.directory, self.raw / "raw"
@@ -247,12 +288,11 @@ class LiveDaggerRunner(Runner):
             # The hand state is the acknowledged command, converted back once. The policy's posture
             # is what a takeover inherits, so this runs before any takeover as well.
             self.feedback.effective_hand = HAND_MAP.actual_to_canonical(
-                np.asarray(result.effective_checkpoint_qcmd_rad, dtype=np.float64))
+                np.asarray(result.effective_checkpoint_qcmd_rad, dtype=np.float64)
+            )
             self.feedback.state[6:] = self.feedback.effective_hand
             if self.hook and self.hook.pending is not None:
-                self.hook.committed(
-                    result, arm, tick=tick, arm_publish_stamp=arm_publish_stamp, arm_events=arm_events
-                )
+                self.hook.committed(result, arm, tick=tick, arm_publish_stamp=arm_publish_stamp, arm_events=arm_events)
                 self.feedback.mode = self.session.shape.mode
                 if self.session.phase == "finished":
                     self.hook.finish()  # the arm sidecar stays open for the last tick's send report
@@ -320,10 +360,8 @@ class DaggerSocket:
         self.server.shutdown()
         self.server.server_close()
         for path in (self.path, self.token_path):
-            try:
+            with contextlib.suppress(FileNotFoundError):
                 path.unlink()
-            except FileNotFoundError:
-                pass
 
 
 def start(args, *, hand_backend, hand_sdk_user, home_arm):
@@ -333,14 +371,24 @@ def start(args, *, hand_backend, hand_sdk_user, home_arm):
     source, controller = build_glove(args)
     source.start()
     try:
-        runner = LiveDaggerRunner(args.dagger_raw, source=source, controller=controller, home_arm=home_arm,
-                                  hand_sdk_user=hand_sdk_user, sdk_user_range_rad=hand_backend.sdk_user_range_rad,
-                                  mode=args.dagger_mode, language_instruction=args.prompt, dataset_hz=CONTROL_HZ)
+        runner = LiveDaggerRunner(
+            args.dagger_raw,
+            source=source,
+            controller=controller,
+            home_arm=home_arm,
+            hand_sdk_user=hand_sdk_user,
+            sdk_user_range_rad=hand_backend.sdk_user_range_rad,
+            mode=args.dagger_mode,
+            language_instruction=args.prompt,
+            dataset_hz=CONTROL_HZ,
+        )
         runner.socket = DaggerSocket(runner, args.dagger_socket)
     except BaseException:
         source.close()
         raise
-    print(f"[G7-DAGGER] glove on {args.glove_port}; console socket {args.dagger_socket}; "
-          f"mode {args.dagger_mode}; episodes under {args.dagger_raw}, RAW under {args.dagger_raw}/raw",
-          flush=True)
+    print(
+        f"[G7-DAGGER] glove on {args.glove_port}; console socket {args.dagger_socket}; "
+        f"mode {args.dagger_mode}; episodes under {args.dagger_raw}, RAW under {args.dagger_raw}/raw",
+        flush=True,
+    )
     return runner
