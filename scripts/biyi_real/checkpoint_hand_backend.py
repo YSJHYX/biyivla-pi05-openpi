@@ -25,7 +25,8 @@ class CheckpointHandCommandResult:
     checkpoint_qcmd_rad: np.ndarray | None = None
     sdk_target_deg: np.ndarray | None = None
     effective_checkpoint_qcmd_rad: np.ndarray | None = None
-    slew_limited: bool = False
+    slew_limited: bool = False  # the velocity limit held the command back this tick
+    range_clipped: bool = False  # the SDK-user range shortened the request
     sent_monotonic_ns: int = 0
 
 
@@ -95,6 +96,12 @@ class CheckpointSG100Backend:
         sdk_deg = np.clip(np.rad2deg(requested), self._sdk_min_deg, self._sdk_max_deg)
         return requested.copy(), np.deg2rad(sdk_deg)
 
+    def acceptance_limits(self) -> dict:
+        """What this backend can do to a request, for whoever checks an acknowledgement against it."""
+        return {
+            "max_step_rad": self.max_velocity_rad_s / float(self._dt_hz) if getattr(self, "_dt_hz", None) else None,
+        }
+
     def send_startup_target(self, checkpoint_qcmd_rad: Any) -> CheckpointHandCommandResult:
         requested, effective = self._apply_sdk_ranges(checkpoint_qcmd_rad)
         sdk_deg = np.rad2deg(effective)
@@ -130,13 +137,21 @@ class CheckpointSG100Backend:
             sent_monotonic_ns=int(submission.sent_monotonic_ns),
         )
 
+    def inhibit(self) -> None:
+        """Refuse motion from now on, in memory and nothing else: no SDK call, no wait. A stop of the
+        devices does this first, before any device call can block."""
+        self.enabled = False
+        self._last_cycle_candidate = None
+
     def set_enabled(self, enabled: bool) -> None:  # noqa: FBT001
         if enabled and (not self.anchored or self.estopped):
             raise RuntimeError("checkpoint hand anchor is required before enable")
-        self.enabled = bool(enabled)
-        self._last_cycle_candidate = None
-        if not self.enabled:
-            self.driver.hold_passive()
+        if enabled:
+            self.enabled = True
+            self._last_cycle_candidate = None
+            return
+        self.inhibit()
+        self.driver.hold_passive()
 
     def _safe_stop(self, reason: str) -> CheckpointHandCommandResult:
         try:
@@ -217,5 +232,62 @@ class CheckpointSG100Backend:
             sdk_target_deg=sdk_deg.copy(),
             effective_checkpoint_qcmd_rad=effective.copy(),
             slew_limited=slew_limited,
+            range_clipped=bool(np.any(candidate != requested)),
             sent_monotonic_ns=int(submission.sent_monotonic_ns),
         )
+
+
+# How close an acknowledgement must be to what the backend's limits say it should be. The backend
+# computes in float64; anything further away is not rounding.
+ACCEPTANCE_TOLERANCE_RAD = 1e-9
+
+
+def explain_acceptance(
+    acknowledged,
+    submitted,
+    previous,
+    *,
+    max_step_rad: float,
+    low,
+    high,
+    slew_limited: bool = False,
+    range_clipped: bool = False,
+) -> dict:
+    """How the command the backend acknowledged differs from the one submitted to it.
+
+    The backend does two things to a request, and only two: it clips it to the hand's SDK-user
+    range, and it moves from its last accepted command towards it by at most one velocity step. An
+    acknowledgement that is exactly what those two leave is returned with its cause (``None``,
+    ``"range"``, ``"slew"`` or ``"range+slew"``). One that is not is refused: it is neither the
+    request nor a limited request, and accepting it would put something on the hand that nobody asked for.
+    """
+    acknowledged = np.asarray(acknowledged, dtype=np.float64)
+    submitted = np.asarray(submitted, dtype=np.float64)
+    low, high = np.asarray(low, dtype=np.float64), np.asarray(high, dtype=np.float64)
+    if acknowledged.shape != (HAND_DOF,) or not np.all(np.isfinite(acknowledged)):
+        raise RuntimeError("hand acknowledgement is not finite 11D")
+    if np.any(acknowledged < low) or np.any(acknowledged > high):
+        raise RuntimeError("hand acknowledgement lies outside the hand's own range")
+    if not 0 < float(max_step_rad) < np.inf:
+        raise RuntimeError("the backend's velocity step is not known, so no difference can be explained")
+    limited = np.clip(submitted, low, high)
+    expected = limited if previous is None else previous + np.clip(limited - previous, -max_step_rad, max_step_rad)
+    if not np.allclose(acknowledged, expected, atol=ACCEPTANCE_TOLERANCE_RAD, rtol=0):
+        raise RuntimeError(
+            "hand command acknowledgement differs from the request in a way the backend's range and "
+            f"velocity limits do not explain (largest gap {float(np.max(np.abs(acknowledged - submitted))):.6f} rad)"
+        )
+    causes = []
+    if not np.allclose(limited, submitted, atol=ACCEPTANCE_TOLERANCE_RAD, rtol=0):
+        causes.append("range")
+    if previous is not None and not np.allclose(expected, limited, atol=ACCEPTANCE_TOLERANCE_RAD, rtol=0):
+        causes.append("slew")
+    if ("range" in causes and not range_clipped) or ("slew" in causes and not slew_limited):
+        # The backend's own flags say it did not do what the numbers say was done.
+        raise RuntimeError(
+            "hand command acknowledgement differs from the request while the backend reports no such limit"
+        )
+    return {
+        "difference": "+".join(causes) if causes else None,
+        "largest_gap_rad": float(np.max(np.abs(acknowledged - submitted))),
+    }

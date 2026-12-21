@@ -229,35 +229,117 @@ Real-robot DAgger batches (the hand taken over by the G7 glove while the arm
 runs the policy) are published by the data-engineering console to their own
 dataset, `PPPPPilot/BiyiDAgger`, with the recorded expert labels per frame
 (`expert_action_mask`, bool[17], hand joints only). Training mixes a local
-snapshot of it into every batch, and each sample carries its own labels:
+snapshot of it into every batch, and each sample carries its own labels
+(bool[horizon, 32]):
 
-- a base demonstration row is what training without labels sees: expert on all 17
-  action dimensions on every step of its window, the steps clamped at an episode's
-  end included;
+- a base demonstration row is what training without labels sees: expert on all 32
+  model action dimensions (the 17 physical joints and the 15 the model pads them
+  up to) on every step of its window, the steps clamped at an episode's end
+  included. On its own, a batch of base rows has exactly the unmasked loss and
+  the unmasked parameter gradient;
 - a DAgger row supervises only the hand joints its recorded correction labelled, on
   its real steps; the policy's arm command and the unlabelled hand joints enter
-  neither the flow target nor `x_t`;
+  neither the flow target nor `x_t` (their model input is noise), and the row's
+  15 padding dimensions are the zeros of training without labels and of inference;
 - the steps a DAgger window clamps at an episode's end carry no label.
 
+The objective checks what reaches it and refuses a batch that breaks any of this:
+an arm dimension labelled on a takeover row, a labelled padding dimension, a
+clean row labelled on some steps only, a takeover window without a label, a
+takeover row whose padding is not zero, a wrong dtype or horizon.
+
 Normalization stays the base dataset's statistics: DAgger rows hold policy arm
-commands, which must not enter them. Naming the snapshot turns it on; without
-it training is exactly what it was. The logged loss is the mean over the
-labelled elements of the 17 physical dimensions, so it is not comparable with
-the unmasked loss, which averages 32 dimensions.
+commands and hand actions nobody labelled, which must not enter them. The
+statistics script reads the base dataset alone, a DAgger source named or not, and
+the ordinary reader refuses a takeover dataset named as the base one. Naming the
+snapshot turns mixing on; without it training is exactly what it was. The loss is
+the mean over every labelled element of the batch, each element weighing one, so
+a source's share of the loss and of the gradient is its share of the labelled
+elements: a clean row brings 32 elements a step, a correction the few joints it
+labelled.
 
 ```bash
-export BIYI_DAGGER_LOCAL_ROOT=/path/to/BiyiDAgger-snapshot  # LeRobot v2.1 dataset root, the directory holding meta/
+# A local snapshot is frozen where it is; nothing is fetched from the Hub. It is
+# frozen only if its tables hold what training may read: a hand label on every
+# frame, on hand joints only.
+python -m scripts.biyi.checkpoint_store freeze-dagger --snapshot /path/to/BiyiDAgger-snapshot
+# A snapshot that adds takeovers to an earlier frozen one is chained to it:
+python -m scripts.biyi.checkpoint_store freeze-dagger --snapshot /path/to/snapshot-v2 --previous /path/to/snapshot-v1
+export BIYI_DAGGER_LOCAL_ROOT=/path/to/BiyiDAgger-snapshot  # frozen LeRobot v2.1 dataset root, the directory holding meta/
 export BIYI_DAGGER_REPO_ID=PPPPPilot/BiyiDAgger             # the default
 export BIYI_DAGGER_REPEAT=1                                 # times each DAgger window appears per pass
 ```
 
-The preflight checks the snapshot as it checks the base dataset: float32[17]
-state and action, a bool[17] mask on hand joints only on every frame, the same
-fps as the base dataset, prompts, videos, and a provenance that marks every
-episode a real-robot hand takeover. The formal run manifest records the
-snapshot's identity (`dagger`), so a resume refuses a changed DAgger dataset.
+The preflight checks the frozen snapshot as it checks the base dataset:
+float32[17] state and action, a bool[17] mask on hand joints only on every
+frame, the same fps as the base dataset, prompts and videos. Its lock must still
+describe every file in it. The training loader reads a snapshot through that one
+identity, so a snapshot changed after it was frozen is refused even when the
+trainer is pointed at it directly, and the trainer binds itself to the run
+manifest's snapshot before it reads anything. The provenance must say of every
+episode that it is a glove takeover recorded on hardware inside the pi0.5 loop,
+which RAW episode it was cleaned from, that no two episodes cover the same
+rows of one, and how the takeover ended: with its Mode 2 confirmed by a
+measured hand posture (`finish_basis: measured_posture`, and the measurement
+said to have confirmed it). A takeover that ended on the session's
+confirmation and the backend's acknowledgement alone -- complete where its
+deployment measured no posture, as production's do today -- is kept in the
+RAW and is refused here; it is left out of the export by name
+(`FINISH_NOT_CONFIRMED_BY_MEASUREMENT`).
+
+The takeover dataset and the base dataset must be a pair, item by item, each
+read from what the two datasets record of themselves and printed by the
+preflight (`PAIRING ...`): frame rate, state and action definitions, camera
+roles, the wrist image transform, the hand coordinate domain and the order of
+the 17 joints. The takeover dataset is held to every item: one it does not
+record is reported as `unverified`, and one of its own values that is not what
+the source contract fixes as `mismatch`; both refuse the run, and nothing is
+filled in on its behalf. The base dataset is normal data and is exempt for
+good, by the user's decision of 2026-12-17: whatever it does not record, or
+records differently, is reported as `exempt` (with a `PAIRING NOTE` line) and
+never refuses a run -- the base datasets exported before the decision and every
+one after it. So the first-round base dataset, which records neither the hand
+domain nor the joint order, is mixed as it is. The price to know: a base
+dataset whose wrist images were exported the other way round, or at another
+frame rate, is reported and read all the same. The formal run manifest records the snapshot's identity (`dagger`:
+revision, lock, contract, every takeover by content), so a resume refuses a
+changed DAgger dataset, and a snapshot chained to an earlier one may add
+takeovers but never change or drop one.
 The memory smoke evidence is bound to it too: run `gpu-smoke` with the same
 variables set. `equivalent_epochs` in the metrics counts base exposures only.
+
+Per step the run logs what each source actually carried: `elements/<source>`,
+`windows/<source>`, `timesteps/<source>`, the takeover steps clamped at an
+episode's end and their ratio, each source's own mean loss `loss/<source>`, and
+what it added to the batch loss `contribution/<source>`. Per logging interval it
+logs the same measures taken once over the interval under `interval/`: the
+takeover share of all labelled elements (against the arithmetic mean of the
+batches' shares, `weight/online_takeover`), each source's mean over all of its
+elements, and the share of windows actually sampled that were takeover windows
+(`interval/exposure_online_takeover`, against `theoretical/exposure_online_takeover`,
+which the dataset sizes imply).
+
+Mixing weights are unchanged: `BIYI_DAGGER_REPEAT` (default 1), the shuffle, the
+sampler and the reduction are what they were; nothing is over-sampled or
+re-weighted, and no batch is forced to hold DAgger data. Each DAgger window
+appears **1×** per epoch next to the base windows, so a batch holds DAgger rows
+in the proportion of DAgger windows to all windows that the shuffle gives
+(with `repeat=k`, k×); and the source weights are **1 and 1**. The numbers,
+as the instruction of 2026-12-17 states them:
+
+> 当前每个有效监督元素等权。在 32 个完整 clean 窗口与一个三步 PINCH 窗口的示例中，DAgger 有效监督元素约占 0.012%。固定输入的 CPU 替身模型实验测得其梯度投影占比约为 0.11%。该实验不能预测正式模型或真实训练中的梯度贡献。
+
+| Example (one batch) | Clean windows | DAgger window | Clean elements | DAgger elements | DAgger share of valid elements | Gradient-projection share, stand-in |
+|---|---|---|---|---|---|---|
+| 32 clean windows + one three-step PINCH window | 32 | 1 | 51,200 | 6 | 0.01172% (about 0.012%) | about 0.11% |
+
+Every valid supervised element weighs the same. The gradient-projection share
+was measured on a stand-in model on CPU with fixed inputs, for the comparison
+of reductions in `fixes_round2/after/p5_reduction_comparison.md`; it does not
+predict what the formal model or a real training run would see. Two other
+reductions were compared there (window-equal, and per-source means with
+explicit weights) and stay offline. Changing the reduction or the weights is
+a decision to take, not a default to set.
 
 Verified locally on CPU, with synthetic data and the exported stand-in of a
 DAgger batch (no training entry, no weights): loading, mixing, the masked loss,

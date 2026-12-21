@@ -242,9 +242,14 @@ function render() {
   $("dagger-focus").disabled = !dgActive || !daggerOwner || !["armed", "correcting", "returning"].includes(dg.phase);
   $("dagger-finish").disabled = !dgActive || !daggerOwner || !dg.can_finish;
   const number = (value, digits = 2) => (value == null || Number.isNaN(Number(value)) ? "—" : Number(value).toFixed(digits));
+  // The takeover's starting mode, where it comes from and whether a trusted reading stands behind it.
+  const grasp = dg?.grasp_mode;
+  const graspText = !grasp ? ""
+    : grasp.policy ? `接管起始模式 ${grasp.policy}（${grasp.trusted ? "可信读数" : "操作者配置，未经可信读数确认"}）。`
+    : `接管起始模式：未配置，接管不会开始（${grasp.reason}）。`;
   $("dagger-status").textContent = dg?.available
     ? (dg.simulation === false
-      ? `实物 · ${dg.phase === "idle" && dg.refused ? `上次接管被拒：${dg.refused}。` : ""}手套闭合量 ${number(dg.glove?.closure)}（指尖 ${number(dg.glove?.aperture_mm, 1)} mm）· 手爪闭合量 ${number(dg.hand_closure)} · ${dg.phase} · 模式 ${dg.mode} · 录制 ${dg.rows} 帧。接管前让手套闭合量接近手爪闭合量；模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指。回初始位后按 2，确认生效再结束。`
+      ? `实物 · ${dg.phase === "idle" && dg.refused ? `上次接管被拒：${dg.refused}。` : ""}手套闭合量 ${number(dg.glove?.closure)}（指尖 ${number(dg.glove?.aperture_mm, 1)} mm）· 手爪闭合量 ${number(dg.hand_closure)} · ${dg.phase} · 模式 ${dg.mode} · 录制 ${dg.rows} 帧。接管前让手套闭合量接近手爪闭合量；模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指。回初始位后按 2，确认生效再结束。${graspText}`
       : `离线模拟 · ${dg.phase} · 实际模式 ${dg.mode} · 臂由策略控制 · 录制 ${dg.rows} 帧。模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指；4 为脚本源，G7 接管不适用。回初始位后按 2，确认生效再结束。`)
     : (dg?.error || "G7 手部接管未启用");
 
@@ -547,6 +552,7 @@ $("robot-prepare").addEventListener("click", () => mutate("robot-prepare", "/api
   prompt: $("prompt").value.trim(), arm_ip: $("arm-ip").value.trim(), arm_port: Number($("arm-port").value),
   hand_hold: selectedFamily === "pi05" && $("hand-hold").checked,
   hand_port: $("hand-port").value.trim(), open_loop_horizon: Number($("horizon").value), max_control_steps: Number($("max-steps").value),
+  dagger_mode: $("dagger-mode").value || null,
 }, "客户端已启动，将连接设备并进入初始位姿"));
 $("robot-enable").addEventListener("click", () => mutate("robot-enable", "/api/robot/enable", {}, "已触发真机使能"));
 $("robot-handoff").addEventListener("click", () => {

@@ -2,12 +2,17 @@
 
 No command starts training. Network writes require the upload subcommand and an
 exact confirmation phrase. Never load optimizer.pt/metadata.pt during inspection.
+
+A frozen dataset snapshot's identity is not this module's own text: it is read through
+``src/openpi/training/dataset_snapshot.py``, which the training loader reads it through too, so that the
+launcher, the preflight and the loader never disagree about what a snapshot is. That module uses the
+standard library only and is loaded here by its path, as the calibration assets are, so that the offline
+lifecycle commands need no installed openpi package.
 """
 
 import argparse
 from datetime import UTC
 from datetime import datetime
-import hashlib
 import importlib.util
 import json
 import math
@@ -32,13 +37,28 @@ SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
-def calibration_assets():
-    # Keep offline lifecycle commands usable without numpy/torch or an installed openpi package.
-    path = Path(__file__).resolve().parents[2] / "src/openpi/shared/normalization_assets.py"
-    spec = importlib.util.spec_from_file_location("biyi_normalization_assets", path)
+def _source_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[2] / path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def calibration_assets():
+    # Keep offline lifecycle commands usable without numpy/torch or an installed openpi package.
+    return _source_module("biyi_normalization_assets", "src/openpi/shared/normalization_assets.py")
+
+
+# One text reads a frozen snapshot's identity for the launcher, the preflight and the training loader.
+snapshot = _source_module("biyi_dataset_snapshot", "src/openpi/training/dataset_snapshot.py")
+digest = snapshot.digest
+file_at = snapshot.file_at
+inventory = snapshot.inventory
+check_inventory = snapshot.check_inventory
+safe_relative = snapshot.safe_relative
+snapshot_files = snapshot.snapshot_files
+dataset_metadata = snapshot.metadata
+DAGGER_LOCK = snapshot.LOCK
 
 
 def calibration_files(checkpoint, expected):
@@ -52,14 +72,6 @@ def calibration_files(checkpoint, expected):
 def require(condition, message):
     if not condition:
         raise ValueError(message)
-
-
-def digest(path):
-    value = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-            value.update(block)
-    return value.hexdigest()
 
 
 def read_json(path):
@@ -76,35 +88,6 @@ def now():
 
 def git(*args):
     return subprocess.check_output(["git", "-C", str(REPO_ROOT), *args], text=True).strip()
-
-
-def safe_relative(name):
-    path = Path(name)
-    require(not path.is_absolute() and path.parts and ".." not in path.parts, "Unsafe manifest path")
-    require(path.as_posix() == name and "\\" not in name, "Non-canonical manifest path")
-    return path
-
-
-def file_at(root, name):
-    path = Path(root)
-    require(not path.is_symlink(), "Symlink root rejected")
-    for part in safe_relative(name).parts:
-        path = path / part
-        require(not path.is_symlink(), "Symlinks are not permitted in artifacts")
-    require(path.is_file() and path.stat().st_size > 0, f"Missing/empty file: {name}")
-    return path
-
-
-def inventory(root, names):
-    return {
-        name: {"sha256": digest(file_at(root, name)), "bytes": file_at(root, name).stat().st_size}
-        for name in sorted(names)
-    }
-
-
-def check_inventory(root, entries):
-    require(bool(entries), "Empty inventory")
-    require(inventory(root, entries) == entries, "File size/checksum mismatch")
 
 
 def validate_run(run):
@@ -133,14 +116,34 @@ def validate_run(run):
     )
     if "dagger" in run:
         dagger = run["dagger"]
+        contract = dagger.get("contract")
         require(
             isinstance(dagger.get("repo_id"), str)
             and type(dagger.get("repeat")) is int
             and dagger["repeat"] > 0
             and type(dagger.get("frames")) is int
             and dagger["frames"] > 0
-            and set(dagger.get("metadata_sha256", {})) == {"info.json", "episodes.jsonl", "tasks.jsonl"}
-            and all(SHA256.fullmatch(value) for value in dagger["metadata_sha256"].values()),
+            and isinstance(dagger.get("revision"), str)
+            and SHA256.fullmatch(dagger["revision"])
+            and isinstance(dagger.get("lock_sha256"), str)
+            and SHA256.fullmatch(dagger["lock_sha256"])
+            and isinstance(contract, dict)
+            and set(contract)
+            == {
+                "label_contract",
+                "episode_source",
+                "input_source",
+                "capture_source",
+                "state_representation",
+                "state_hand_domain",
+                "action_hand_domain",
+                "camera_transforms",
+                "batches",
+                "runs",
+            }
+            and isinstance(dagger.get("runs"), dict)
+            and bool(dagger["runs"])
+            and all(SHA256.fullmatch(value) for value in dagger["runs"].values()),
             "Invalid DAgger provenance",
         )
 
@@ -196,39 +199,82 @@ def validate_recipe(value):
     return value
 
 
-def dataset_metadata(path):
-    """Read actual full-train snapshot dimensions, checking both metadata tables."""
-    info = read_json(file_at(path, "meta/info.json"))
-    count, frames = info.get("total_episodes"), info.get("total_frames")
-    require(type(count) is int and count > 0, "Invalid metadata total_episodes")
-    require(type(frames) is int and frames > 0, "Invalid metadata total_frames")
-    episodes = [json.loads(line) for line in file_at(path, "meta/episodes.jsonl").read_text().splitlines()]
-    require(
-        len(episodes) == count and [row.get("episode_index") for row in episodes] == list(range(count)),
-        "Expected contiguous dataset episode IDs",
-    )
-    require(all(type(row.get("length")) is int and row["length"] > 0 for row in episodes), "Invalid episode length")
-    require(sum(row["length"] for row in episodes) == frames, "Episode lengths disagree with total_frames")
-    return {"dataset_episodes": count, "dataset_frames": frames}
+def dagger_runs(source):
+    """Every episode's recorded rows (state, action, labels) by content, under its export run.
+
+    Content, not files: a later snapshot may lay the same takeover out in another file.
+    """
+    import pyarrow.parquet as pq
+
+    info = read_json(file_at(source, "meta/info.json"))
+    runs = {}
+    for line in file_at(source, "meta/source_provenance.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        index = row["lerobot_episode_index"]
+        parquet = Path(source) / info["data_path"].format(
+            episode_chunk=index // info["chunks_size"], episode_index=index
+        )
+        names = ("observation.state", "action", "expert_action_mask")
+        table = pq.read_table(parquet, columns=list(names))
+        from openpi.training.source_contract import content_digest
+
+        runs[row["export_run_id"]] = {
+            "raw": row["source_raw_sha256"],
+            "rows": [row["source_start_index"], row["source_end_index"]],
+            # The contract's digest of the stored values: the one a merged dataset's provenance records.
+            "content": content_digest({name: table[name].to_pylist() for name in names}),
+        }
+    return runs
+
+
+def freeze_dagger(source, repo_id=DAGGER_REPO, previous=None):
+    """Freeze a local DAgger snapshot where it is, and chain it to the one before it.
+
+    Its identity is the content of every file in it, the contract its provenance states and every
+    episode's recorded rows. Nothing is fetched and nothing is signed: the dataset never has to
+    reach the Hub for a run to be bound to exactly what it read. With ``previous``, a frozen
+    snapshot, every takeover it holds must be here unchanged: a snapshot may add takeovers, never
+    change or drop one a run was trained on.
+    """
+    from openpi.training.dagger import check_provenance
+    from openpi.training.dagger import check_records
+
+    source = Path(source).expanduser().resolve()
+    lock_path = source / DAGGER_LOCK
+    require(not lock_path.exists(), f"{lock_path} exists: a frozen snapshot is never frozen again")
+    # What its tables hold, episode by episode, as the preflight checks it: a snapshot is frozen only if it
+    # is what training may read.
+    check_records(source)
+    contract = check_provenance(source, read_json(file_at(source, "meta/info.json"))["total_episodes"])
+    lock = {
+        "repo_id": repo_id,
+        "contract": contract,
+        "runs": dagger_runs(source),
+        "files": inventory(source, snapshot_files(source)),
+    }
+    if previous is not None:
+        parent = read_json(file_at(Path(previous).expanduser().resolve(), DAGGER_LOCK))
+        changed = sorted(
+            run for run, entry in parent["runs"].items() if lock["runs"].get(run, {}).get("content") != entry["content"]
+        )
+        require(
+            not changed,
+            "the previous snapshot holds takeovers that are different or missing here: " + ", ".join(changed),
+        )
+        lock["parent"] = parent["revision"]
+        lock["added"] = sorted(set(lock["runs"]) - set(parent["runs"]))
+    lock["revision"] = snapshot.revision(lock)
+    write_json(lock_path, lock)
+    return lock
 
 
 def dagger_identity(path, repo_id, repeat):
-    """Content identity of a local DAgger snapshot; its recorded labels are checked by the training preflight."""
+    """Identity of a frozen local DAgger snapshot, read back from its lock and checked against its files; its recorded labels are checked by the training preflight and by the loader, which read this identity through the same text."""
     require(
         isinstance(repo_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_id), "Invalid DAgger repo"
     )
     require(type(repeat) is int and repeat > 0, "Invalid DAgger repeat")
-    metadata = dataset_metadata(path)
-    return {
-        "repo_id": repo_id,
-        "local_root": str(Path(path).expanduser().resolve()),
-        "repeat": repeat,
-        "episodes": metadata["dataset_episodes"],
-        "frames": metadata["dataset_frames"],
-        "metadata_sha256": {
-            name: digest(file_at(path, f"meta/{name}")) for name in ("info.json", "episodes.jsonl", "tasks.jsonl")
-        },
-    }
+    return {**snapshot.identity(path, repo_id), "repeat": repeat}
 
 
 def persistent_root(value):
@@ -287,15 +333,17 @@ def freeze_dataset(root, revision):
 
 
 def dataset_identity(path, revision, episode_count=100):
+    """Identity of a frozen base dataset snapshot: its Hub lock checked against every file in it, so that a
+    changed action, a replaced video or a file added since it was frozen is another dataset or none."""
     require(type(episode_count) is int and episode_count > 0, "Invalid episode count")
-    lock = read_json(file_at(path, "dataset_lock.json"))
+    frozen = snapshot.base_lock(path)
     require(
-        SHA.fullmatch(revision) and lock["revision"] == revision and lock["repo_id"] == DATASET_REPO,
+        frozen is not None
+        and SHA.fullmatch(revision)
+        and frozen["revision"] == revision
+        and frozen["repo_id"] == DATASET_REPO,
         "Dataset lock/revision mismatch; use freeze-dataset",
     )
-    check_inventory(path, lock["files"])
-    actual = {p.relative_to(path).as_posix() for p in Path(path).rglob("*") if p.is_file() or p.is_symlink()}
-    require(actual == set(lock["files"]) | {"dataset_lock.json"}, "Frozen dataset contains unexpected files")
     info = read_json(file_at(path, "meta/info.json"))
     require(info["total_episodes"] == episode_count, f"Formal recipe requires exactly {episode_count} episodes")
     episodes = [json.loads(line) for line in file_at(path, "meta/episodes.jsonl").read_text().splitlines()]
@@ -307,7 +355,7 @@ def dataset_identity(path, revision, episode_count=100):
         "repo_id": DATASET_REPO,
         "revision": revision,
         "episodes": list(range(episode_count)),
-        "lock_sha256": digest(Path(path) / "dataset_lock.json"),
+        "lock_sha256": frozen["lock_sha256"],
     }
     if "total_frames" in info:
         identity["frames"] = dataset_metadata(path)["dataset_frames"]
@@ -645,6 +693,10 @@ def main():
     freeze = commands.add_parser("freeze-dataset")
     freeze.add_argument("--persistent-root", required=True)
     freeze.add_argument("--revision", required=True)
+    freeze_dagger_command = commands.add_parser("freeze-dagger")
+    freeze_dagger_command.add_argument("--snapshot", type=Path, required=True, help="a local DAgger dataset root")
+    freeze_dagger_command.add_argument("--repo-id", default=DAGGER_REPO)
+    freeze_dagger_command.add_argument("--previous", type=Path, help="the frozen snapshot this one adds takeovers to")
     for command in ("seal", "pack"):
         child = commands.add_parser(command)
         child.add_argument("--run-dir", type=Path, required=True)
@@ -668,6 +720,19 @@ def main():
     args = parser.parse_args()
     if args.command == "freeze-dataset":
         freeze_dataset(storage_root(args.persistent_root), args.revision)
+    elif args.command == "freeze-dagger":
+        lock = freeze_dagger(args.snapshot, args.repo_id, args.previous)
+        print(
+            json.dumps(
+                {
+                    "revision": lock["revision"],
+                    "takeovers": len(lock["runs"]),
+                    "added": lock.get("added"),
+                    "parent": lock.get("parent"),
+                },
+                indent=2,
+            )
+        )
     elif args.command == "seal":
         seal_checkpoint(args.run_dir, args.step)
     elif args.command == "pack":

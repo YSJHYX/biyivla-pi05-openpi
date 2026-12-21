@@ -181,9 +181,20 @@ class LoopRunner(Runner):
         class Camera:
             offline_simulation = True
 
+            def __init__(self, role):
+                self.role = role
+
             def latest_before(self, now):
+                # A simulated camera: its role and frame number are the loop's own, and its device
+                # time is a simulated clock of its own, 30 frames a second, not this host's clock.
                 return RealSenseFrame(
-                    "mock", now, now / 1e6, owner.cycles, np.full((8, 8, 3), 25, dtype=np.uint8), None
+                    self.role,
+                    now,
+                    owner.cycles * 1000.0 / 30,
+                    owner.cycles,
+                    np.full((8, 8, 3), 25, dtype=np.uint8),
+                    None,
+                    device_clock="simulated",
                 )
 
         class PolicyBuffer(runtime.ActionChunkBuffer):
@@ -208,8 +219,8 @@ class LoopRunner(Runner):
                 arm_backend=Arm(),
                 hand_backend=Hand(),
                 hand_state_proxy=self.feedback.effective_hand.copy(),
-                head_camera=Camera(),
-                wrist_camera=Camera(),
+                head_camera=Camera("head"),
+                wrist_camera=Camera("right_wrist"),
                 image_tools=None,
             )
         except LoopStoppedError:

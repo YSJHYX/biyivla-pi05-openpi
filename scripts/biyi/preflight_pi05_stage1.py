@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 
 from openpi.policies.biyivla_policy import BiyiVLAOutputs
 from openpi.training import config as training_config
+from openpi.training.dagger import dagger_data_config
 from openpi.training.data_loader import create_torch_dataset
 from openpi.training.data_loader import transform_dataset
 from scripts.biyi import training_runtime
@@ -62,73 +63,50 @@ def fingerprint(root: Path, repo_id: str, selected: tuple[int, ...] | None, epis
 def validate_dagger(source: training_config.DaggerSource, data, model, base_fps, *, require_stats: bool) -> dict:
     """Check the published DAgger dataset the way the base one is checked, its recorded labels included."""
     from openpi.training import data_loader
-    from openpi.training.dagger import MASK_FEATURE
-    from openpi.training.dagger import check_provenance
-    from scripts.biyi import checkpoint_store as store
+    from openpi.training.dagger import check_layout
+    from openpi.training.dagger import check_records
+    from openpi.training.dagger import pairing_report
+    from openpi.training.dagger import verified_snapshot
 
     root = Path(source.local_root)
-    identity = store.dagger_identity(root, source.repo_id, source.repeat)
     info = json.loads((root / "meta/info.json").read_text())
-    features = info["features"]
-    for key in ("observation.state", "action"):
-        if features[key]["shape"] != [17] or features[key]["dtype"] != "float32":
-            raise ValueError(f"DAgger {key} must be float32[17]")
-    mask_feature = features.get(MASK_FEATURE)
-    if not mask_feature or mask_feature["shape"] != [17] or mask_feature["dtype"] != "bool":
-        raise ValueError(f"DAgger {MASK_FEATURE} must be bool[17]")
-    for key in ("observation.images.head", "observation.images.wrist"):
-        if key not in features:
-            raise ValueError(f"Missing DAgger {key}")
-    # A DAgger window must span the same time as a base one.
-    if info["fps"] != base_fps:
-        raise ValueError(f"DAgger dataset fps {info['fps']} differs from the base dataset's {base_fps}")
-    episodes = [json.loads(line) for line in (root / "meta/episodes.jsonl").read_text().splitlines()]
-    episode_stats = [json.loads(line) for line in (root / "meta/episodes_stats.jsonl").read_text().splitlines()]
-    if [row["episode_index"] for row in episode_stats] != list(range(len(episodes))):
-        raise ValueError("DAgger episode statistics order/count mismatch")
-    tasks = [json.loads(line) for line in (root / "meta/tasks.jsonl").read_text().splitlines()]
-    if not tasks or not all(isinstance(task.get("task"), str) and task["task"].strip() for task in tasks):
-        raise ValueError("DAgger collection-time task prompts are missing")
-    if len(episodes) != info["total_episodes"] or sum(row["length"] for row in episodes) != info["total_frames"]:
-        raise ValueError("DAgger episode/frame totals disagree with info.json")
+    rate = info.get("fps")
+    if not (isinstance(rate, int) and not isinstance(rate, bool) and rate > 0):
+        raise ValueError(f"DAgger dataset fps {rate!r} is not a positive frame rate")
+    # A DAgger window spans the same time as a base one when the base says the same rate. A base that says
+    # another is normal data and is exempt: reported by the pairing below, never a refusal.
+    _, episodes, _ = check_layout(root)
     provenance = [json.loads(line) for line in (root / "meta/source_provenance.jsonl").read_text().splitlines()]
     if len(provenance) != len(episodes):
         raise ValueError("DAgger provenance must describe every episode")
-    check_provenance(root, len(episodes))
-
-    task_ids = {task["task_index"] for task in tasks}
-    columns = ["episode_index", "frame_index", "task_index", "observation.state", "action", MASK_FEATURE]
-    for index, row in enumerate(episodes):
-        if row["episode_index"] != index or row["length"] <= 0:
-            raise ValueError(f"Invalid DAgger episode metadata at {index}")
-        chunk = index // info["chunks_size"]
-        parquet = root / info["data_path"].format(episode_chunk=chunk, episode_index=index)
-        table = pq.read_table(parquet, columns=columns)
-        if table.num_rows != row["length"]:
-            raise ValueError(f"DAgger episode {index} length mismatch")
-        frames = np.asarray(table["frame_index"].to_pylist()).reshape(-1)
-        episode_ids = np.asarray(table["episode_index"].to_pylist()).reshape(-1)
-        episode_tasks = np.asarray(table["task_index"].to_pylist()).reshape(-1)
-        masks = np.asarray(table[MASK_FEATURE].to_pylist(), dtype=bool)
-        if (
-            masks.shape != (row["length"], 17)
-            or masks[:, :6].any()
-            or not masks.any(axis=1).all()
-            or not np.array_equal(frames, np.arange(row["length"]))
-            or not np.all(episode_ids == index)
-            or not set(episode_tasks).issubset(task_ids)
-        ):
-            raise ValueError(f"DAgger episode {index} must label hand joints on every frame")
-        for key in ("observation.state", "action"):
-            values = np.asarray(table[key].to_pylist(), dtype=np.float32)
-            if values.shape != (row["length"], 17) or not np.isfinite(values).all():
-                raise ValueError(f"DAgger episode {index} {key} violates finite float32[T,17]")
-        for key in ("observation.images.head", "observation.images.wrist"):
-            if features[key]["dtype"] != "video":
-                continue
-            video = root / info["video_path"].format(episode_chunk=chunk, episode_index=index, video_key=key)
-            if not video.is_file() or video.stat().st_size == 0:
-                raise ValueError(f"Missing DAgger {video}")
+    # What the dataset says of itself, paired with the base dataset it is mixed into, and that it is the
+    # frozen snapshot its lock says it is: the same identity the training loader reads it through.
+    base_root = getattr(data, "local_root", None)
+    if not base_root:
+        raise ValueError("the base dataset has no local snapshot; the DAgger data cannot be paired with it")
+    identity = {**verified_snapshot(root, source.repo_id, base_root=base_root), "repeat": source.repeat}
+    # What the two datasets have in common is read from what each records of itself; each item is named.
+    # The takeover dataset must carry every one; the base dataset is normal data and is exempt.
+    for line in pairing_report(root, base_root):
+        print(line)
+    # The DAgger rows go through the base dataset's transforms and its normalization statistics: what the
+    # checkpoint was trained with, never statistics taken over mixed rows.
+    derived = dagger_data_config(data, source)
+    shared = (
+        "norm_stats",
+        "asset_id",
+        "normalization_policy",
+        "use_quantile_norm",
+        "prompt_from_task",
+        "repack_transforms",
+        "data_transforms",
+        "model_transforms",
+    )
+    if any(getattr(derived, field) != getattr(data, field) for field in shared):
+        raise ValueError("the DAgger dataset is not read with the base dataset's transforms and statistics")
+    print(f"PAIRING {'base normalization statistics':<28}= VERIFIED (the DAgger rows use the base dataset's)")
+    # What its tables hold, episode by episode -- the check the launcher froze it on, read again here.
+    check_records(root)
 
     # What training reads: a window with its labels, through the production transforms.
     takeover, repacked = data_loader.create_dagger_takeover_dataset(data, source, model.action_horizon, model)
@@ -187,6 +165,11 @@ def validate(
     root = Path(config.data.base_config.local_root)
     if not root.is_dir():
         raise FileNotFoundError(root)
+    # A base dataset frozen from the Hub carries a lock; it is read only as what the lock says it is, every
+    # file of it, which is also what the training loader checks.
+    from openpi.training import dataset_snapshot
+
+    dataset_snapshot.base_lock(root)
     info = json.loads((root / "meta/info.json").read_text())
     features = info["features"]
     for key in ("observation.state", "action"):

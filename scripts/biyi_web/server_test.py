@@ -338,6 +338,7 @@ def test_process_waits_for_enable_and_stops_through_sigint():
         " print('[REAL] ARMED;', flush=True)\n"
         " time.sleep(60)\n"
         "except KeyboardInterrupt:\n"
+        ' print(\'[WEB-CONTROL] devices_stopped {"hand": "ok", "arm": "ok", "errors": []}\', flush=True)\n'
         " print('TEARDOWN_COMPLETE', flush=True)\n"
     )
     try:
@@ -376,6 +377,7 @@ except KeyboardInterrupt:
     print('TEST_CTRL_C_CAUGHT', flush=True)
     time.sleep(.05)
 finally:
+    print('[WEB-CONTROL] devices_stopped {"hand": "ok", "arm": "ok", "errors": []}', flush=True)
     print('TEST_TEARDOWN_COMPLETE', flush=True)
 """
     app.robot.start(
@@ -575,6 +577,8 @@ class Driver:
     def read_feedback(self):
         return SimpleNamespace(sdk_callback_positions_rad=np.arange(11)*.2, valid=True,
             received_monotonic_ns=time.monotonic_ns(), joint_modes=(7,)*11, canonical_valid=False)
+    def stop(self):
+        print('TEST_HAND_PASSIVE_STOP', flush=True)
 if sys.argv[2] == 'before_handler':
     print('[REAL] ARMED;', flush=True)
     time.sleep(.15)
@@ -594,6 +598,7 @@ except EmergencyStopRequested:
     except KeyboardInterrupt:
         print('TEST_CTRL_C_CAUGHT_AFTER_SAVE', flush=True)
 finally:
+    print('[WEB-CONTROL] devices_stopped {"hand": "ok", "arm": "ok", "errors": []}', flush=True)
     print('TEST_TEARDOWN_COMPLETE', flush=True)
 """
     try:
@@ -617,7 +622,10 @@ finally:
         def index(text):
             return next(i for i, line in enumerate(lines) if text in line)
 
-        assert index("TEST_HAND_DISABLED") < index("TEST_ARM_DISABLED") < index("TEST_ARM_SLOW_STOP")
+        # Motion is refused in memory on both sides first, the arm's flag at once; then each
+        # device's stop runs on its own thread, the hand first by a short grace.
+        assert index("TEST_ARM_DISABLED") < index("TEST_HAND_DISABLED")
+        assert index("TEST_HAND_DISABLED") < index("TEST_HAND_PASSIVE_STOP") < index("TEST_ARM_SLOW_STOP")
         assert index("emergency_disarmed") < index("emergency_saved ") < index("emergency_ctrl_c")
         assert index("emergency_ctrl_c") < index("TEST_CTRL_C_CAUGHT_AFTER_SAVE") < index("TEST_TEARDOWN_COMPLETE")
     finally:

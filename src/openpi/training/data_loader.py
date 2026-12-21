@@ -1,5 +1,6 @@
 from collections.abc import Iterator, Sequence
 import dataclasses
+import json
 import logging
 import multiprocessing
 import os
@@ -128,14 +129,97 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+def classify_dataset(root, features=None) -> tuple[str, list[str]]:
+    """What a dataset is, by what it holds: ``clean_demo``, ``hand_only_dagger``, ``inspection_artifact`` or
+    ``inconsistent``, with the facts the classification rests on.
+
+    Nothing in a dataset's name or its directory is read. A dataset that stores the expert mask, or whose
+    provenance rows say they are hand-only takeovers, is takeover data: in it the arm's command is what the
+    policy sent, not an expert label, and training on it without the mask would supervise the arm with it.
+    A dataset that stores ``recorded_action`` and no ``action`` is the layout of the offline inspection
+    artifact. A dataset that says two of these at once, or half of one, is ``inconsistent``.
+    """
+    from pathlib import Path
+
+    root = Path(root)
+    facts = []
+    if features is None:
+        info = root / "meta/info.json"
+        if not info.is_file():
+            return "inconsistent", [f"{info}: missing"]
+        features = json.loads(info.read_text()).get("features") or {}
+    mask, action, recorded = "expert_action_mask" in features, "action" in features, "recorded_action" in features
+    if mask:
+        facts.append("stores expert_action_mask")
+    if recorded:
+        facts.append("stores recorded_action")
+    if not action:
+        facts.append("stores no action")
+    provenance = root / "meta/source_provenance.jsonl"
+    rows = (
+        [json.loads(line) for line in provenance.read_text().splitlines() if line.strip()]
+        if provenance.is_file()
+        else []
+    )
+    takeover_rows = [row for row in rows if row.get("label_contract") == "hand_only_v1"]
+    withheld_rows = [row for row in rows if row.get("publication_allowed") is False]
+    if takeover_rows:
+        facts.append(f"{len(takeover_rows)} of {len(rows)} provenance rows say hand_only_v1")
+    if withheld_rows:
+        facts.append(f"{len(withheld_rows)} of {len(rows)} provenance rows say the episode is not for publication")
+    if takeover_rows and len(takeover_rows) != len(rows):
+        return "inconsistent", facts  # some episodes are takeovers and others are not
+    if mask and len(takeover_rows) != len(rows):
+        return "inconsistent", facts  # a mask without every row saying what it labels
+    if recorded and action:
+        return "inconsistent", facts
+    if recorded:
+        return "inspection_artifact", facts
+    if mask or takeover_rows:
+        if not action:
+            return "inconsistent", facts
+        return "hand_only_dagger", facts
+    if not action or withheld_rows:
+        return "inconsistent", facts
+    return "clean_demo", facts
+
+
+def _refused(kind, facts, root) -> ValueError:
+    what = {
+        "hand_only_dagger": (
+            "a real-robot hand takeover dataset: the arm's command in it is what the policy sent, not an "
+            "expert label, so it is never read as demonstrations. It enters training only as a DAgger source "
+            "(config.dagger, read with the expert mask)"
+        ),
+        "inspection_artifact": (
+            "a hand-only inspection artifact; it requires the explicit offline acceptance loader "
+            "(offline_mask_acceptance)"
+        ),
+        "inconsistent": "neither a demonstration dataset nor a takeover dataset nor an inspection artifact",
+    }[kind]
+    return ValueError(f"the dataset at {root} is {what} ({'; '.join(facts)})")
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig,
     action_horizon: int,
     model_config: _model.BaseModelConfig,
     *,
     offline_mask_acceptance=None,
+    reader: Literal["plain", "masked_takeover", "inspection"] = "plain",
 ) -> Dataset:
-    """Create a dataset for training."""
+    """Create a dataset for training.
+
+    ``reader`` says who is asking, and what each may read is decided by what the dataset holds
+    (``classify_dataset``), never by its name:
+
+    * ``plain`` -- the training loader's base half, validation, the preflight, the normalization statistics,
+      sampling and visualisation: a clean demonstration dataset only. A hand takeover dataset or an
+      inspection artifact is refused: read without their masks, the arm's commands in them would be taken
+      for expert labels.
+    * ``masked_takeover`` -- a DAgger source: a hand takeover dataset only, which it reads with the mask.
+    * ``inspection`` -- the explicit offline acceptance: an inspection artifact only.
+    """
     repo_id = data_config.repo_id
     if repo_id is None:
         raise ValueError("Repo ID is not set. Cannot create dataset.")
@@ -145,13 +229,26 @@ def create_torch_dataset(
     if offline_mask_acceptance is not None:
         from openpi.training.mask_acceptance import VerifiedTakeoverDataset
 
+        kind, facts = classify_dataset(data_config.local_root)
+        if kind != "inspection_artifact":
+            raise _refused(kind, facts, data_config.local_root)
         return VerifiedTakeoverDataset(data_config, action_horizon, offline_mask_acceptance)
-    if data_config.local_root is not None:
-        from pathlib import Path
-
-        if (Path(data_config.local_root).parent / "offline_manifest.json").is_file():
-            raise ValueError("hand-only inspection artifact requires explicit offline acceptance loader")
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id, root=data_config.local_root)
+    # A snapshot that carries a lock is read only as what its lock says it is, every file of it: the
+    # preflight and the launcher check a base dataset through the same text.
+    from openpi.training import dataset_snapshot
+
+    dataset_snapshot.base_lock(dataset_meta.root)
+    kind, facts = classify_dataset(dataset_meta.root, dict(dataset_meta.features))
+    # A DAgger reader also takes a dataset that says two things at once, as long as it stores the mask: the
+    # provenance check then names every row that is wrong, which is the more useful refusal.
+    allowed = {
+        "plain": {"clean_demo"},
+        "masked_takeover": {"hand_only_dagger", "inconsistent"},
+        "inspection": {"inspection_artifact"},
+    }[reader]
+    if kind not in allowed or (reader == "masked_takeover" and "expert_action_mask" not in dataset_meta.features):
+        raise _refused(kind, facts, data_config.local_root)
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
         root=data_config.local_root,

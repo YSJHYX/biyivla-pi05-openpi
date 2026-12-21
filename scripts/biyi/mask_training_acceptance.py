@@ -124,7 +124,7 @@ def load_takeover(artifact, de_root, horizon, stats, de_python):
     return cfg, data_loader.create_torch_dataset(cfg, horizon, None, offline_mask_acceptance=ctx)
 
 
-def make_batch(cfg, dataset, indices, horizon, source, *, perturb=None):
+def make_batch(cfg, dataset, indices, horizon, source, *, perturb=None, perturb_padded=None):
     raw = []
     for index in indices:
         row = dict(dataset[index])
@@ -133,12 +133,18 @@ def make_batch(cfg, dataset, indices, horizon, source, *, perturb=None):
             perturb(row["action"])
         pad = row.get("action_is_pad", row.get("recorded_action_is_pad")).numpy()
         if source == "clean_demo":
-            mask = np.broadcast_to((~pad)[:, None], (horizon, 17)).copy()
+            # Every element, as training without labels supervises it: the model's padding
+            # dimensions and the steps an episode's end clamps included.
+            mask = np.ones((horizon, 32), dtype=bool)
         else:
-            mask = row["action_mask"].numpy().copy()
-            if mask[:, :6].any():
+            physical = row["action_mask"].numpy().copy()
+            if physical[:, :6].any():
                 raise ValueError("policy arm labels prohibited")
-        row["acceptance_physical_mask"] = mask
+            mask = np.zeros((horizon, 32), dtype=bool)  # a correction never labels the padding
+            mask[:, :17] = physical
+        row["acceptance_mask"] = mask
+        row["acceptance_physical_mask"] = mask[:, :17]
+        row["acceptance_pad"] = pad
         raw.append(row)
 
     class Rows:
@@ -156,14 +162,14 @@ def make_batch(cfg, dataset, indices, horizon, source, *, perturb=None):
 
         def __getitem__(self, index):
             item = transformed[index]
-            mask = np.zeros((horizon, 32), dtype=bool)
-            mask[:, :17] = raw[index]["acceptance_physical_mask"]
-            return dict(item, action_mask=mask)
+            return dict(item, action_mask=torch.from_numpy(raw[index]["acceptance_mask"]))
 
     loader = data_loader.TorchDataLoader(
         WithMask(), local_batch_size=len(indices), num_batches=1, num_workers=0, shuffle=False, framework="pytorch"
     )
     batch = next(iter(loader))
+    if perturb_padded is not None:
+        perturb_padded(batch["actions"])  # the model's padded [B,H,32] actions, after the transforms
     observation = model_types.Observation.from_dict(batch)
     return SimpleNamespace(
         observation=observation,
@@ -171,6 +177,7 @@ def make_batch(cfg, dataset, indices, horizon, source, *, perturb=None):
         mask=batch["action_mask"],
         source=source,
         raw_actions=np.stack([r["action"].numpy() for r in raw]),
+        pads=np.stack([r["acceptance_pad"] for r in raw]),
         statistics=masked_statistics(
             np.stack([r["action"].numpy() for r in raw]), np.stack([r["acceptance_physical_mask"] for r in raw])
         ),
@@ -192,45 +199,85 @@ def run_once(batch):
     return loss.detach(), gradients, model.x_t, model.last_state.detach().clone()
 
 
+def run_unmasked(batch):
+    """What training without labels does to the batch: the mean over every element, on the same noise and time."""
+    torch.manual_seed(1984)
+    model = CPUExpert(batch.actions.shape[1])
+    noise = torch.randn_like(batch.actions)
+    time = torch.linspace(0.2, 0.7, len(batch.actions))
+    loss = model(batch.observation, batch.actions, noise=noise, time=time).mean()
+    loss.backward()
+    return loss.detach(), torch.cat([p.grad.flatten() for p in model.parameters()])
+
+
 def verify(cfg, dataset, indices, horizon, source):
     baseline = make_batch(cfg, dataset, indices, horizon, source)
+    before = run_once(baseline)
+    report = {
+        "source": source,
+        "mask_shape": list(baseline.mask.shape),
+        "valid_elements": int(baseline.mask.sum()),
+    }
+
+    def move(loss_and_gradients, action):
+        """Loss and gradient of the batch with its padded ``action`` moved, as a fresh pass computes them."""
+
+        def change(actions):
+            actions[action] = actions[action] + 3
+
+        other = run_once(make_batch(cfg, dataset, indices, horizon, source, perturb_padded=change))
+        assert not torch.equal(loss_and_gradients[0], other[0])
+        assert not torch.equal(loss_and_gradients[1], other[1])
+
+    if source == "clean_demo":
+        # On its own a batch of clean rows is the unmasked objective: the same loss on the same
+        # noise and time, the same gradient, and the unmasked denominator, B x H x 32.
+        unmasked = run_unmasked(baseline)
+        assert torch.allclose(before[0], unmasked[0])
+        assert torch.equal(before[1], unmasked[1])
+        assert int(baseline.mask.sum()) == baseline.mask.numel()
+        report.update(equals_unmasked_loss=True, equals_unmasked_gradient=True, unmasked_loss=float(unmasked[0]))
+        # The padding dimensions, and a step an episode's end clamps, are supervised as without labels.
+        assert baseline.pads[1, -1], "the second row must end in clamped steps"
+        steps = baseline.actions.shape[1]
+        for name, action in (("padding", (0, 0, 20)), ("clamped_tail_step", (1, steps - 1, 3))):
+            move(before, action)
+            report[f"{name}_supervised"] = True
+        active = 0
+    else:
+        active = int(torch.nonzero(baseline.mask[0, 0])[0])  # exactly the authorized per-step labels
 
     def change_arm(action):
         action[:, :6] += 1000
 
     changed = make_batch(cfg, dataset, indices, horizon, source, perturb=change_arm)
-    before, after = run_once(baseline), run_once(changed)
+    after = run_once(changed)
     if source == "online_takeover":
+        # The policy's recorded arm is no label: it changes nothing, not the flow target.
         assert baseline.statistics == changed.statistics
         assert all(torch.equal(a, b) for a, b in zip(before, after, strict=True))
-        # Exactly the authorized per-step labels, never hard-coded all-hand labels.
-        active = int(torch.nonzero(baseline.mask[0, 0])[0])
     else:
         assert not torch.equal(before[0], after[0])
         assert not torch.equal(before[1], after[1])
-        active = 0
 
     def change_expert(action):
         action[0, active] += 3
 
-    corrected = make_batch(cfg, dataset, indices, horizon, source, perturb=change_expert)
-    expert = run_once(corrected)
+    expert = run_once(make_batch(cfg, dataset, indices, horizon, source, perturb=change_expert))
     assert not torch.equal(before[0], expert[0])
     assert not torch.equal(before[1], expert[1])
     assert not torch.equal(before[2], expert[2])
     assert torch.equal(before[3], after[3])
-    return {
-        "source": source,
-        "mask_shape": list(baseline.mask.shape),
-        "valid_elements": int(baseline.mask.sum()),
-        "recorded_arm_invariance": source == "online_takeover",
-        "expert_change_affects_loss_gradient": True,
-        "arm_observation_preserved": True,
-        "optimizer_steps": 0,
-        "weight_writes": 0,
-        "loss": float(before[0]),
-        "gradient_norm": float(torch.linalg.vector_norm(before[1])),
-    }
+    report.update(
+        recorded_arm_invariance=source == "online_takeover",
+        expert_change_affects_loss_gradient=True,
+        arm_observation_preserved=True,
+        optimizer_steps=0,
+        weight_writes=0,
+        loss=float(before[0]),
+        gradient_norm=float(torch.linalg.vector_norm(before[1])),
+    )
+    return report
 
 
 def main(argv=None):
@@ -258,7 +305,7 @@ def main(argv=None):
     stats, sha = fixed_stats(args.output / "stats")
     clean = clean_fixture(args.output / "clean")
     cfg, ds = load_clean(clean, 4, stats)
-    results = [verify(cfg, ds, [0, 5], 4, "clean_demo")]
+    results = [verify(cfg, ds, [0, 5], 4, "clean_demo")]  # the second row ends in clamped steps
     cfg, ds = load_takeover(args.takeover_artifact, args.data_engineering_root, 4, stats, args.data_engineering_python)
     results.append(verify(cfg, ds, [0, len(ds) - 1], 4, "online_takeover"))
     report = {

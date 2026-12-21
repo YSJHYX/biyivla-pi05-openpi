@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 from io import BytesIO
 import json
 from pathlib import Path
 import sys
 import threading
 import time
-from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlencode
 from urllib.parse import urlsplit
@@ -36,10 +36,20 @@ class CameraHub:
 
     def _camera_factory(self):
         if self._factory is None:
-            sys.path.insert(0, str(self.avp_root))
-            from sg100_teleop.camera.realsense_camera import RealSenseCamera
+            package = Path(self.avp_root).expanduser().resolve() / "sg100_teleop"
+            loaded = sys.modules.get("sg100_teleop")
+            if loaded is not None and not Path(loaded.__file__).resolve().is_relative_to(package):
+                # Another checkout is already loaded: it is refused, not used in place of this one.
+                raise RuntimeError(
+                    f"sg100_teleop is already loaded from {Path(loaded.__file__).resolve().parent}, "
+                    f"not from the configured AVP-SG100 checkout {package.parent}"
+                )
+            sys.path.insert(0, str(package.parent))
+            from sg100_teleop.camera import realsense_camera
 
-            self._factory = RealSenseCamera
+            if not Path(realsense_camera.__file__).resolve().is_relative_to(package):
+                raise RuntimeError(f"sg100_teleop was imported from another checkout than {package.parent}")
+            self._factory = realsense_camera.RealSenseCamera
         return self._factory
 
     def devices(self) -> list[dict]:
@@ -179,6 +189,25 @@ class CameraHub:
             }
 
 
+@dataclass(frozen=True)
+class RemoteFrame:
+    """One frame of the shared capture, as the dashboard served it.
+
+    ``host_receive_monotonic_ns`` is this host's monotonic clock; ``device_timestamp_ms`` is the
+    camera's own clock in milliseconds, with ``device_clock`` saying which clock that is. A server
+    that does not provide the device time leaves it ``None``: nothing fills it in. Preview and the
+    policy's input do not need it; a G7 takeover does, and is refused without it.
+    """
+
+    role: str
+    serial: str
+    host_receive_monotonic_ns: int
+    frame_number: int
+    device_timestamp_ms: float | None
+    device_clock: str
+    color_rgb: np.ndarray
+
+
 class RemoteCamera:
     """RealSenseCamera-compatible, lossless access to the dashboard's capture ring.
 
@@ -193,6 +222,7 @@ class RemoteCamera:
         if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
             raise ValueError("--camera-url 只能包含本机地址和端口")
         self.base_url = base_url.rstrip("/")
+        self.role = str(role)
         self.key = "head" if role == "head" else "wrist"
         self.serial = serial
         self.expected_model = expected_model
@@ -208,14 +238,31 @@ class RemoteCamera:
         query = urlencode({"before_ns": int(timestamp_ns)})
         with urlopen(f"{self.base_url}/api/cameras/raw/{self.key}?{query}", timeout=3) as response:
             body = response.read(2_000_001)
-            timestamp = int(response.headers["X-Frame-Timestamp-Ns"])
-            number = int(response.headers["X-Frame-Number"])
+            headers = response.headers
+            timestamp = int(headers["X-Frame-Timestamp-Ns"])
+            number = int(headers["X-Frame-Number"])
+            # The device time is taken as the server wrote it, or left absent. Never estimated.
+            device = headers.get("X-Frame-Device-Timestamp-Ms")
+            role, served_serial = headers.get("X-Frame-Role"), headers.get("X-Frame-Serial", "")
+            device_clock = headers.get("X-Frame-Device-Clock") or "unknown"
         if len(body) > 2_000_000:
             raise RuntimeError("共享相机帧超出大小限制")
         rgb = np.load(BytesIO(body), allow_pickle=False)
         if rgb.dtype != np.uint8 or rgb.shape != (480, 640, 3) or timestamp > timestamp_ns:
             raise RuntimeError("共享相机帧格式或时间戳无效")
-        return SimpleNamespace(color_rgb=rgb, host_receive_monotonic_ns=timestamp, frame_number=number)
+        if role is not None and role != self.role:
+            raise RuntimeError(f"网页相机角色不符：请求 {self.role}，返回 {role}")
+        if served_serial and served_serial != self.serial:
+            raise RuntimeError("网页相机序列号与真机客户端不一致")
+        return RemoteFrame(
+            role=self.role,
+            serial=self.serial,
+            host_receive_monotonic_ns=timestamp,
+            frame_number=number,
+            device_timestamp_ms=None if device is None else float(device),
+            device_clock=device_clock,
+            color_rgb=rgb,
+        )
 
     def stop(self) -> None:
         pass

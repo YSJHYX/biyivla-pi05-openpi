@@ -69,6 +69,12 @@ class ActionChunkBuffer:
         self._executed_total = 0
         self._steps_since_install = 0
         self._hold_count = 0
+        # Where the installed chunk came from and which of its rows was handed out last, for a
+        # recording that must say which inference request each executed action belongs to.
+        self._install_index = 0
+        self._source: dict | None = None
+        self._discarded = 0
+        self._last: tuple[int, int, bool] | None = None
 
     @property
     def ready(self) -> bool:
@@ -87,6 +93,24 @@ class ActionChunkBuffer:
         return self._hold_count
 
     @property
+    def last_action_source(self) -> dict:
+        """Which installed chunk the action ``next_action`` handed out last belongs to, the index of
+        its row in the chunk as the policy returned it (the rows discarded before the first executed
+        one included in the count), whether it is the held final row, how many rows of that chunk
+        were discarded, and what is known of the request that produced it (``request``; None when
+        the chunk was installed without one)."""
+        if self._last is None:
+            raise RuntimeError("No action was handed out yet")
+        chunk, index, held = self._last
+        return {
+            "chunk": chunk,
+            "action_index": index + self._discarded,
+            "held": held,
+            "discarded_rows": self._discarded,
+            "request": None if self._source is None else dict(self._source),
+        }
+
+    @property
     def remaining(self) -> np.ndarray:
         if self._chunk is None:
             raise RuntimeError("No action chunk is installed")
@@ -95,6 +119,7 @@ class ActionChunkBuffer:
     def discard(self) -> None:
         self._chunk = None
         self._cursor = 0
+        self._source = None
 
     def request_due(self, open_loop_horizon: int) -> bool:
         """Return whether another request must start before this chunk drains."""
@@ -104,13 +129,19 @@ class ActionChunkBuffer:
         remaining = len(self.remaining)
         return self._steps_since_install >= open_loop_horizon or remaining <= open_loop_horizon
 
-    def install_initial(self, actions: Any) -> None:
+    def install_initial(self, actions: Any, *, source: dict | None = None) -> None:
         self._chunk = validate_action_chunk(actions, self.action_horizon)
         self._cursor = 0
         self._steps_since_install = 0
+        self._install_index += 1
+        self._source, self._discarded = source, 0
 
-    def install_response(self, actions: Any, *, request_tick: int) -> int:
-        """Install a response and return its actual delay in control ticks."""
+    def install_response(self, actions: Any, *, request_tick: int, source: dict | None = None) -> int:
+        """Install a response and return its actual delay in control ticks.
+
+        ``source`` says what is known of the inference request that produced ``actions``; the
+        buffer keeps it for ``last_action_source`` and nothing else.
+        """
 
         response = validate_action_chunk(actions, self.action_horizon)
         actual_delay = self._executed_total - int(request_tick)
@@ -123,6 +154,8 @@ class ActionChunkBuffer:
         self._chunk = response[actual_delay:].copy()
         self._cursor = 0
         self._steps_since_install = 0
+        self._install_index += 1
+        self._source, self._discarded = source, actual_delay
         return actual_delay
 
     def next_action(self) -> np.ndarray:
@@ -130,7 +163,8 @@ class ActionChunkBuffer:
 
         if self._chunk is None:
             raise RuntimeError("No action chunk is installed")
-        if self._cursor < len(self._chunk):
+        held = self._cursor >= len(self._chunk)
+        if not held:
             action = self._chunk[self._cursor]
             self._cursor += 1
         else:
@@ -139,6 +173,7 @@ class ActionChunkBuffer:
             # already-issued inference request finishes.
             action = self._chunk[-1]
             self._hold_count += 1
+        self._last = (self._install_index, len(self._chunk) - 1 if held else self._cursor - 1, held)
         self._executed_total += 1
         self._steps_since_install += 1
         return action.copy()

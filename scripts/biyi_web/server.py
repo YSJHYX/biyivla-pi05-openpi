@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from collections.abc import Callable
 import contextlib
 from dataclasses import dataclass
 from datetime import datetime
@@ -33,6 +34,8 @@ from urllib.request import urlopen
 import numpy as np
 
 from scripts.biyi_real.emergency_stop import DEFAULT_SNAPSHOT_DIR
+from scripts.biyi_real.run_pi05_real import CLOSURE_SOURCES
+from scripts.biyi_real.run_pi05_real import DAGGER_MODE_KEYS
 from scripts.biyi_web import model_catalog
 from scripts.biyi_web.camera import CameraHub
 from scripts.biyi_web.evaluation import STEPS as EVALUATION_STEPS
@@ -65,6 +68,10 @@ class Settings:
     glove_sdk_dir: Path | None = None
     aperture_neutral_mm: float | None = None
     aperture_active_mm: float | None = None
+    closure_source: str | None = None
+    closure_evidence: Path | None = None
+    dagger_mode: str | None = None
+    policy_grasp_mode: str | None = None
     dagger_raw_dir: Path = REPO_ROOT / "data" / "g7_dagger"
     no_station_lock: bool = False
 
@@ -159,11 +166,25 @@ class ManagedProcess:
         self.config: dict = {}
         self.emergency_ready = threading.Event()
         self.emergency: dict = {"requested": False, "phase": "idle", "snapshot": None, "error": None}
+        # The client's own account of its device stop ([WEB-CONTROL] devices_stopped), once read.
+        self.stop_report: dict | None = None
+        self.on_exit: Callable[[], None] | None = None  # told once, after the client's exit was recorded
 
     @property
     def active(self) -> bool:
         with self.lock:
             return self.process is not None and self.process.poll() is None
+
+    def stopped_by_report(self) -> bool:
+        """Whether the client itself reported both devices stopped. Its exit alone says nothing
+        about the hardware: a process can exit with a hand still holding its last target."""
+        report = self.stop_report
+        return bool(
+            report is not None
+            and report.get("hand") in ("ok", "not_connected")
+            and report.get("arm") in ("ok", "not_connected")
+            and not report.get("errors")
+        )
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -173,6 +194,7 @@ class ManagedProcess:
                 "error": self.error,
                 "config": dict(self.config),
                 "emergency": dict(self.emergency),
+                "stop_report": dict(self.stop_report) if self.stop_report else None,
             }
 
     def start(self, command: list[str], config: dict, env: dict) -> None:
@@ -184,6 +206,7 @@ class ManagedProcess:
             self.config = dict(config)
             self.emergency_ready.clear()
             self.emergency = {"requested": False, "phase": "idle", "snapshot": None, "error": None}
+            self.stop_report = None
             try:
                 self.process = subprocess.Popen(
                     command,
@@ -213,6 +236,11 @@ class ManagedProcess:
                         continue
                     if "[WEB-CONTROL] emergency_ready" in line:
                         self.emergency_ready.set()
+                    if "[WEB-CONTROL] devices_stopped " in line:
+                        try:
+                            self.stop_report = json.loads(line.partition("[WEB-CONTROL] devices_stopped ")[2])
+                        except ValueError:
+                            self.stop_report = {"hand": "unknown", "arm": "unknown", "errors": ["停机报告无法解析"]}
                     if self.emergency["requested"]:
                         if "[WEB-CONTROL] emergency_disarmed" in line:
                             self.emergency["phase"] = "disarmed"
@@ -243,9 +271,17 @@ class ManagedProcess:
             code = process.wait()
             with self.lock:
                 if self.process is process:
-                    stopping = self.state == "stopping"
-                    self.state = "stopped" if code == 0 or stopping else "error"
-                    self.error = None if self.state == "stopped" else f"进程退出（code={code}），请查看运行日志"
+                    # "stopped" rests on the client's own stop report, never on its exit alone.
+                    if code == 0 and self.stopped_by_report():
+                        self.state, self.error = "stopped", None
+                    else:
+                        self.state = "error"
+                        self.error = f"进程退出（code={code}），请查看运行日志"
+                        if not self.stopped_by_report():
+                            self.error = (
+                                f"客户端已退出（code={code}），但没有报告手和手臂的停止结果："
+                                "进程退出不等于设备已停，请核对 SG100 与 RM65 的状态并查看运行日志"
+                            )
                     if self.emergency["requested"]:
                         if self.emergency["snapshot"] and self.emergency.get("ctrl_c_requested"):
                             self.emergency["phase"] = "complete"
@@ -257,7 +293,12 @@ class ManagedProcess:
                         if code != 0 or self.emergency["error"]:
                             self.state = "error"
                             self.error = self.emergency["error"] or f"紧急停止客户端异常退出（code={code}）"
+                    on_exit = self.on_exit
+                else:
+                    on_exit = None
             self.log(self.name, f"进程已退出，code={code}")
+            if on_exit is not None:
+                on_exit()
         finally:
             process.stdout.close()
             if process.stdin:
@@ -348,7 +389,12 @@ class ControlApp:
         self.cameras = cameras or CameraHub(settings.avp_root, self.log)
         from scripts.biyi_web.dagger import DaggerClient
 
-        self.dagger = DaggerClient(settings.dagger_sim_socket) if settings.dagger_sim_socket else None
+        # How this console may touch real devices follows how it was started. It never follows
+        # whether a takeover client happens to exist: the live one appears with the first robot
+        # client and must not turn the console into the simulated one.
+        self.mode = "live" if settings.dagger_live else "sim" if settings.dagger_sim_socket else "plain"
+        self.dagger: DaggerClient | None = DaggerClient(settings.dagger_sim_socket) if self.mode == "sim" else None
+        self.robot.on_exit = self._robot_exited
         self.handoff = "idle"
         self.mutation_lock = threading.RLock()
         self.inference_lock = threading.Lock()
@@ -391,21 +437,36 @@ class ControlApp:
         }
 
     def _dagger_disabled_reason(self) -> str:
-        if self.settings.dagger_live:
+        if self.mode == "live":
             return "G7 手部接管随真机客户端启用：请先启动真机客户端"
         return "G7 手部接管未启用：控制台需以 --dagger-live 或 --dagger-sim-socket 启动"
 
+    def _robot_exited(self) -> None:
+        """The robot client is gone, and with it its takeover runner: the reference goes with it."""
+        if self.mode == "live":
+            self.dagger = None
+
+    def _live_dagger(self):
+        """The takeover client of the running robot client; none while no robot client runs.
+
+        A live runner makes its socket while starting up and removes it when it exits, so a client
+        outlives its usefulness exactly as long as the process it belongs to."""
+        if self.dagger is not None and not self.robot.active:
+            self.dagger = None
+        return self.dagger
+
     def dagger_snapshot(self):
-        if self.dagger is None:
+        client = self.dagger if self.mode == "sim" else self._live_dagger()
+        if client is None:
             return {"available": False, "live_ready": False, "error": self._dagger_disabled_reason()}
         try:
-            return dict(self.dagger.request("status"), available=True)
+            return dict(client.request("status"), available=True)
         except (OSError, ValueError) as exc:
             return {"available": False, "live_ready": False, "error": self._dagger_unavailable(exc)}
 
     def _dagger_unavailable(self, exc) -> str:
         # A live runner makes its socket while starting up and removes it when it exits.
-        return f"真机客户端的接管通道不可用：{exc.strerror or exc}" if self.dagger.live else str(exc)
+        return f"真机客户端的接管通道不可用：{exc.strerror or exc}" if self.mode == "live" else str(exc)
 
     def _check_model_choice(self, payload: dict) -> str:
         loaded = self.model.config.get("model_family", "pi05")
@@ -498,6 +559,12 @@ class ControlApp:
                     "--seed",
                     str(seed),
                 ]
+            if family == "pi05" and self.settings.policy_grasp_mode is not None:
+                # The operator's declared expectation, forwarded by the server so that the robot
+                # client checks it against a trusted mode source when one stands, and starts the
+                # takeover on it when none does. It is not a trusted reading itself.
+                config.update(declared_grasp_mode=self.settings.policy_grasp_mode)
+                command += ["--declared-grasp-mode", self.settings.policy_grasp_mode]
             if mode == "rtc" and family == "pi05":
                 schedule = payload.get("schedule", "exp")
                 if schedule not in ("exp", "linear", "ones", "zeros"):
@@ -564,6 +631,22 @@ class ControlApp:
             if not isinstance(requested_hold, bool):
                 raise ValueError("Grasp hold 必须为布尔值")
             hand_hold = family == "pi05" and requested_hold
+            # The grasp mode a takeover starts in, chosen on the page for this task. The console's own
+            # --dagger-mode stands when the page names none; with neither, and no --policy-grasp-mode for
+            # the policy server to forward, the client would have no mode to start a takeover in, so it
+            # is not started: the choice is asked for here, while the task is prepared, and never later
+            # in the control loop.
+            dagger_mode = payload.get("dagger_mode") or None
+            if dagger_mode is not None and (not isinstance(dagger_mode, str) or dagger_mode not in DAGGER_MODE_KEYS):
+                raise ValueError("G7 接管模式必须是 1、2、3、5、6 之一")
+            if self.settings.dagger_mode is not None:
+                dagger_mode = self.settings.dagger_mode
+            if self.settings.dagger_live and dagger_mode is None and self.settings.policy_grasp_mode is None:
+                raise ValueError(
+                    "G7 手部接管需要一个起始抓握模式：请在页面的“G7 接管模式”里选择（1 自由、2 全握、3 三指、"
+                    "5 捏取——电机任务、6 双指；AVP 抓握形态，不是 SG100 的 MODE7），或以 --dagger-mode / "
+                    "--policy-grasp-mode 启动控制台"
+                )
             serials = self.cameras.snapshot()["serials"]
             config = {
                 "prompt": prompt,
@@ -576,6 +659,8 @@ class ControlApp:
                 "model_family": family,
                 "action_horizon": action_horizon,
             }
+            if self.settings.dagger_live:
+                config["dagger_mode"] = dagger_mode
             command = [
                 self.settings.robot_python,
                 "-u",
@@ -610,14 +695,30 @@ class ControlApp:
                 str(max_steps),
             ]
             if self.settings.dagger_live:
-                command += self._dagger_arguments()
+                command += self._dagger_arguments(dagger_mode)
             if self.settings.no_station_lock:
                 command.append("--no-station-lock")
-            self.robot.start(command, config, self.environment())
+            try:
+                self.robot.start(command, config, self.environment())
+            except BaseException:
+                # Nothing runs: the takeover channel prepared for the client goes with the client that
+                # never was, as it does with one that exits.
+                self._robot_exited()
+                raise
 
-    def _dagger_arguments(self) -> list[str]:
-        """The live takeover travels inside the real runner, in a private directory made per run."""
+    def _dagger_arguments(self, mode: str | None = None) -> list[str]:
+        """The live takeover travels inside the real runner, in a private directory made per run.
+
+        ``mode`` is the grasp mode a takeover starts in when no trusted source gives one: what the page
+        chose for this task. Called without one, it is the console's own ``--dagger-mode``; with neither,
+        no mode is passed and the client takes the one the policy server forwards of the console's
+        ``--policy-grasp-mode``, or asks for one where it has a terminal.
+        """
         settings = self.settings
+        if mode is None:
+            mode = settings.dagger_mode
+        if mode is not None and mode not in DAGGER_MODE_KEYS:
+            raise ValueError("G7 接管模式必须是 1、2、3、5、6 之一")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
         private = settings.dagger_raw_dir / stamp
         private.mkdir(parents=True, mode=0o700)
@@ -630,15 +731,24 @@ class ControlApp:
             "--g7-dagger",
             "--glove-port",
             str(settings.glove_port),
-            "--aperture-neutral-mm",
-            str(settings.aperture_neutral_mm),
-            "--aperture-active-mm",
-            str(settings.aperture_active_mm),
             "--dagger-socket",
             str(private / "runner.sock"),
             "--dagger-raw",
             str(private / "episodes"),
         ]
+        if settings.closure_source is not None:
+            arguments += ["--closure-source", settings.closure_source]
+        if settings.closure_source == "aperture":
+            arguments += [
+                "--aperture-neutral-mm",
+                str(settings.aperture_neutral_mm),
+                "--aperture-active-mm",
+                str(settings.aperture_active_mm),
+            ]
+        if settings.closure_evidence is not None:
+            arguments += ["--closure-evidence", str(settings.closure_evidence)]
+        if mode is not None:
+            arguments += ["--dagger-mode", mode]
         if settings.glove_sdk_dir is not None:
             arguments += ["--glove-sdk-dir", str(settings.glove_sdk_dir)]
         return arguments
@@ -746,31 +856,38 @@ class ControlApp:
                 )
                 return saved
             if route.startswith("/api/dagger/"):
-                if self.dagger is None:
+                if self.mode == "plain":
                     raise ValueError(self._dagger_disabled_reason())
                 op = route.removeprefix("/api/dagger/")
                 if op not in ("start", "done", "key", "finish"):
                     raise ValueError("未知 DAgger 操作")
+                client = self.dagger if self.mode == "sim" else self._live_dagger()
+                if client is None:
+                    raise ValueError(self._dagger_disabled_reason())
                 try:
-                    return self.dagger.request(op, payload)
+                    return client.request(op, payload)
                 except OSError as exc:
-                    if not self.dagger.live:
+                    if not client.live:
                         raise
                     raise ValueError(self._dagger_unavailable(exc)) from None
-            if self.dagger is not None and self.dagger.live:
+            if self.mode == "live":
+                client = self._live_dagger()
                 if route == "/api/robot/stop":
-                    # Close the recording first; the runner removes its socket as it exits.
-                    with contextlib.suppress(OSError, ValueError):
-                        self.dagger.request("stop")
+                    # The runner latches and ends its loop; the client's cleanup then stops the devices.
+                    if client is not None:
+                        with contextlib.suppress(OSError, ValueError):
+                            client.request("stop")
                     self.robot.stop()
                     return {"ok": True}
                 if route == "/api/robot/emergency-stop":
                     # The real emergency path acts on the hardware; the runner is latched after it.
                     self.robot.emergency_stop()
-                    with contextlib.suppress(OSError, ValueError):
-                        self.dagger.request("emergency-stop")
+                    if client is not None:
+                        with contextlib.suppress(OSError, ValueError):
+                            client.request("emergency-stop")
                     return {"ok": True}
-            if self.dagger is not None:
+            if self.mode == "sim":
+                # The simulated console keeps real devices and models closed.
                 if route in ("/api/robot/stop", "/api/robot/emergency-stop"):
                     return self.dagger.request(route.rsplit("/", 1)[-1])
                 if route in {
@@ -959,10 +1076,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send(
                     output.getvalue(),
                     "application/octet-stream",
-                    headers={
-                        "X-Frame-Timestamp-Ns": frame.host_receive_monotonic_ns,
-                        "X-Frame-Number": frame.frame_number,
-                    },
+                    headers=self._frame_headers(frame, app.cameras.serials.get(key, "")),
                 )
             elif path in ("/stream/head.mjpg", "/stream/wrist.mjpg"):
                 self._stream(path.split("/")[-1].split(".")[0])
@@ -989,6 +1103,26 @@ class RequestHandler(BaseHTTPRequestHandler):
             pass
         except (ValueError, OSError, RuntimeError, ImportError) as exc:
             self._json({"error": str(exc)}, 400)
+
+    def _frame_headers(self, frame, serial) -> dict:
+        """A frame's identity as headers. The first two are the original ones. What a G7 takeover
+        records beside them (the camera's own clock in milliseconds and which clock, the role and
+        the camera) follows, so that an older client ignores it; a frame without the device time
+        is served without it, and then a takeover is refused rather than recorded with a made-up
+        time. Preview and the policy's input never needed it."""
+        headers = {
+            "X-Frame-Timestamp-Ns": frame.host_receive_monotonic_ns,
+            "X-Frame-Number": frame.frame_number,
+            "X-Frame-Serial": str(serial or ""),
+        }
+        device = getattr(frame, "device_timestamp_ms", None)
+        if device is not None:
+            headers["X-Frame-Device-Timestamp-Ms"] = repr(float(device))
+            headers["X-Frame-Device-Clock"] = str(getattr(frame, "device_clock", None) or "unknown")
+        role = getattr(frame, "role", None)
+        if role:
+            headers["X-Frame-Role"] = str(role)
+        return headers
 
     def _stream(self, key: str) -> None:
         self.send_response(200)
@@ -1050,14 +1184,42 @@ def main() -> None:
     parser.add_argument(
         "--dagger-live",
         action="store_true",
-        help="在真机客户端里启用 G7 手部接管并录制（实物执行；需同时给出手套串口和指尖距离标定）",
+        help="在真机客户端里启用 G7 手部接管并录制（实物执行；需给出手套串口、闭合量的标定证据，"
+        "并由操作者配置接管的起始抓握模式）",
     )
     parser.add_argument("--glove-port", help="--dagger-live 用的 G7 串口")
     parser.add_argument(
         "--glove-sdk-dir", type=Path, help="G7 SDK 目录（默认 $G7_SDK_DIR 或 ~/G7_sdk_1.2.8.7_linux_x86_64）"
     )
-    parser.add_argument("--aperture-neutral-mm", type=float, help="张开手的拇指尖–食指尖距离")
-    parser.add_argument("--aperture-active-mm", type=float, help="捏紧时的拇指尖–食指尖距离")
+    parser.add_argument(
+        "--aperture-neutral-mm", type=float, help="张开手的拇指尖–食指尖距离（仅 --closure-source aperture）"
+    )
+    parser.add_argument(
+        "--aperture-active-mm", type=float, help="捏紧时的拇指尖–食指尖距离（仅 --closure-source aperture）"
+    )
+    parser.add_argument(
+        "--closure-source",
+        choices=CLOSURE_SOURCES,
+        default=None,
+        help="手部闭合量的来源（默认 index_flexion，即校准后的 AVP 特征；aperture 指尖距离须显式选择）",
+    )
+    parser.add_argument(
+        "--closure-evidence", type=Path, help="闭合量标定证据记录（make_closure_evidence.py）；没有它接管不会开始"
+    )
+    parser.add_argument(
+        "--dagger-mode",
+        choices=DAGGER_MODE_KEYS,
+        default=None,
+        help="没有可信模式读数时接管起始的抓握模式（AVP 抓握形态 1 自由、2 全握、3 三指、5 捏取、6 双指，"
+        "不是 SG100 的 MODE7）：控制台级配置，优先于页面为本次任务选的模式；本身不是可信读数",
+    )
+    parser.add_argument(
+        "--policy-grasp-mode",
+        choices=DAGGER_MODE_KEYS,
+        default=None,
+        help="操作者配置的抓握模式，由推理服务随元数据转给真机客户端；π0.5 只输出 17D 动作、不报告自身抓握模式，"
+        "所以它不是可信读数：没有可信读数、也没有 --dagger-mode 时接管以它起始，并如实记为未经可信读数确认",
+    )
     parser.add_argument("--dagger-raw-dir", type=Path, default=Settings.dagger_raw_dir, help="接管录制目录")
     parser.add_argument(
         "--no-station-lock",
@@ -1078,14 +1240,22 @@ def main() -> None:
             parser.error(f"Python 环境不存在：{executable}")
     if args.dagger_live and args.dagger_sim_socket:
         parser.error("--dagger-live 与 --dagger-sim-socket 不能同时使用")
-    if args.dagger_live and not (
-        args.glove_port and args.aperture_neutral_mm is not None and args.aperture_active_mm is not None
+    if args.dagger_live and not args.glove_port:
+        parser.error("--dagger-live 需要给出 --glove-port")
+    aperture_given = args.aperture_neutral_mm is not None or args.aperture_active_mm is not None
+    if args.closure_source == "aperture" and not (
+        args.aperture_neutral_mm is not None and args.aperture_active_mm is not None
     ):
-        parser.error("--dagger-live 需要同时给出 --glove-port、--aperture-neutral-mm 和 --aperture-active-mm")
-    if args.aperture_neutral_mm is not None and not (
+        parser.error("--closure-source aperture 需要同时给出 --aperture-neutral-mm 和 --aperture-active-mm")
+    if aperture_given and args.closure_source != "aperture":
+        # The tip distance is never a fallback: only the explicit aperture source takes it.
+        parser.error("指尖距离只在 --closure-source aperture 下使用")
+    if aperture_given and not (
         args.aperture_active_mm is not None and 0.0 <= args.aperture_active_mm < args.aperture_neutral_mm
     ):
         parser.error("指尖距离标定需要 0 <= active < neutral，单位毫米")
+    if (args.closure_evidence is not None or args.dagger_mode is not None) and not args.dagger_live:
+        parser.error("--closure-evidence 和 --dagger-mode 只随 --dagger-live 使用")
     app = ControlApp(Settings(**vars(args)))
     server = ControlServer((args.host, args.port), app)
     # RemoteCamera must use the actual port, including during port=0 tests.

@@ -2,8 +2,8 @@
 
 ``VerifiedTakeoverDataset`` reads one hand-only inspection artifact. ``MixedTakeoverDataset``
 puts it next to the base demonstrations so that a batch can hold both: every sample carries
-its own ``action_mask`` over the 17 action dimensions, a base row (a clean demonstration, arm
-and hand both expert) supervises all of them, a takeover row only the hand joints its
+its own ``action_mask``, a base row (a clean demonstration, arm and hand both expert) on every
+action dimension, the model's padding included, a takeover row only the hand joints its
 recorded correction labelled. ``MixedTakeoverDataset`` and ``WithActionMasks`` also carry the
 real-robot DAgger data that ``dagger`` reads.
 """
@@ -172,11 +172,13 @@ class MixedTakeoverDataset:
     """Base demonstrations and takeover windows side by side, each sample with its own labels.
 
     ``windows`` lists the takeover dataset's indices that become samples: those whose window holds
-    a label, so no element of a batch is spent on nothing. A base row is expert on all 17 action
-    dimensions on every step of its window, the steps clamped at the episode's end included: what
-    training without labels supervises. A takeover row supervises only the hand joints its recorded
-    correction labelled, on its real steps; the policy's arm is never a label. ``repeat`` is how
-    many times each takeover window appears in one pass, next to every base window.
+    a label, so no element of a batch is spent on nothing. A base row is expert on every element of
+    its window: all 17 action dimensions and the model's padding dimensions, on every step, the
+    steps clamped at the episode's end included. That is exactly what training without labels
+    supervises, so on its own a batch of base rows has the unmasked loss. A takeover row supervises
+    only the hand joints its recorded correction labelled, on its real steps; the policy's arm and
+    the padding are never its labels. ``repeat`` is how many times each takeover window appears in
+    one pass, next to every base window.
     """
 
     def __init__(self, base, takeover, windows, repeat=1):
@@ -193,12 +195,14 @@ class MixedTakeoverDataset:
     def __getitem__(self, index):
         if index < len(self.base):
             item = dict(self.base[index])
-            # A clean demonstration is expert on all 17 dimensions, on every step of its window.
+            # A clean demonstration is expert on every element: 17 dimensions and the model's padding.
             mask = np.ones((len(item["actions"]), 17), dtype=bool)
+            whole = True
         else:
             item = dict(self.takeover[self.windows[(index - len(self.base)) % len(self.windows)]])
             mask = np.asarray(item.pop("action_mask"), dtype=bool)
-        return dict(item, action_mask=mask)
+            whole = False
+        return dict(item, action_mask=mask, whole_action=whole)
 
 
 class WithActionMasks:
@@ -213,8 +217,11 @@ class WithActionMasks:
     def __getitem__(self, index):
         item = self.source[index]
         physical = np.asarray(item.pop("action_mask"), dtype=bool)
+        whole = bool(item.pop("whole_action", False))
         mask = np.zeros((*physical.shape[:-1], self.model_action_dim), dtype=bool)
         mask[..., :17] = physical
+        if whole:
+            mask[..., 17:] = True  # the padding, supervised as training without labels supervises it
         return dict(self.transform(item), action_mask=mask)
 
 

@@ -7,9 +7,12 @@ live runner does it in a background thread, because the control loop keeps runni
 
 The pi0.5 loop has no AVP telemetry publisher, so the episode is filled from what it recorded:
 
-* measured: the 17D state (arm feedback, the acknowledged hand command), the 17D command (the
-  policy's arm request, the acknowledged SDK-user hand command), the expert mask, the mode
-  generation, the camera frames with their receive times, and the arm and hand send times;
+* the 17D state: the arm half is measured feedback, with the time it arrived; the hand half is
+  the backend's last acknowledged command, with the time the loop took that acknowledgement (this
+  loop has no measured hand feedback, and the episode says so rather than calling it measured);
+* the 17D command (the policy's arm request, the acknowledged SDK-user hand command), the expert
+  mask, the mode generation, the camera frames with their receive times, and the arm and hand send
+  times;
 * the curator's validity flags say what the loop checked on that tick: a recorded row exists only
   inside a takeover with a healthy session and a valid arm state (``motion_enabled``,
   ``tracking_valid``, ``telemetry_valid``), and a fault ends the episode before its row
@@ -18,7 +21,13 @@ The pi0.5 loop has no AVP telemetry publisher, so the episode is filled from wha
   ``timestamp_ns`` follows the later of its arm send report and its hand send, and never precedes
   the tick before it;
 * declared, with no source in this loop: SG100 feedback modes (7), the sender rate and channel,
-  the arm status, the camera model and serial. The sidecar says so in ``provenance_note``.
+  the arm status, the camera model and serial. The sidecar says so in ``provenance_note``;
+* how the takeover ended (``takeover_finish_basis``, ``takeover_physical_confirmation``) and whether
+  its grasp mode stood on a trusted reading (``takeover_mode_source_trusted``), from the recorder's
+  status; the sidecar beside the media carries the same in full. ``training_ready`` is false as
+  recorded, whatever the end stood on: a deployment that measures no hand posture lets a takeover
+  finish on the session's confirmation and this request's acknowledgement (the user's requirement of
+  2026-12-17), and that is said here, never passed off as a measured finish.
 
 A live takeover is written as hardware-executed; a simulated one as synthetic, which the
 data-engineering publisher refuses.
@@ -36,6 +45,7 @@ import uuid
 
 import numpy as np
 from PIL import Image
+from sg100_teleop.data_collection import source_contract as contract
 from sg100_teleop.data_collection.vla_raw_schema import DATASET_STATUS
 from sg100_teleop.data_collection.vla_raw_schema import HAND_ACTION_DOMAIN
 from sg100_teleop.data_collection.vla_raw_schema import ROBOT_JOINT_NAMES
@@ -49,6 +59,8 @@ from sg100_teleop.data_collection.vla_raw_validator import validate_episode
 from sg100_teleop.data_collection.vla_raw_writer import save_episode_atomic
 from sg100_teleop.robot.sg100_driver import SG100HardwareMap
 
+from scripts.biyi_real import offline_dagger
+
 ARM_COMMAND_MAX_AGE_NS = 100_000_000  # RAW max_arm_command_age_ns
 YES, NO = np.ones((), dtype=bool), np.zeros((), dtype=bool)  # the stored flags
 
@@ -59,13 +71,21 @@ ROLES = (("head", "head"), ("right_wrist", "wrist"))
 NOTE = (
     "Written from the DAgger hook's own record of a pi0.5 control-loop takeover. The validity "
     "flags are derived from what that loop checked per tick; there is no AVP telemetry. Sequence "
-    "numbers are control tick indices. SG100 feedback modes, the sender rate and channel, the arm "
-    "status and the camera model and serial are declared constants, not measured."
+    "numbers are control tick indices. The arm state is measured RM65 feedback. The hand state is "
+    "the backend's last acknowledged position command, not measured feedback; its source time is "
+    "when the loop took that acknowledgement. SG100 feedback modes, the sender rate and channel, "
+    "the arm status and the camera model and serial are declared constants, not measured."
 )
+QPOS_SEMANTICS = (
+    "RM65 arm: measured joint feedback; SG100 hand: the backend's last acknowledged position "
+    "command, not measured feedback (SG100 feedback map F_FB_PENDING)"
+)
+HAND_STATE_SOURCE = "sg100_acknowledged_command"
+ARM_STATE_SOURCE = "rm65_measured_feedback"
 
 
 def load_recording(directory):
-    """The manifest and rows of a finished hook recording."""
+    """The manifest and rows of a complete hook recording; an incomplete one is refused."""
     directory = Path(directory)
     for name in ("manifest.json", "frames.jsonl"):
         if not (directory / name).is_file():
@@ -74,6 +94,29 @@ def load_recording(directory):
     rows = [json.loads(line) for line in (directory / "frames.jsonl").read_text().splitlines()]
     if not rows:
         raise ValueError(f"{directory}: the takeover recorded no row")
+    # The recorder says how the takeover ended (offline_dagger.OfflineDagger.status). Only a
+    # complete recording becomes an episode; one that faulted, was stopped, or whose media or send
+    # reports did not complete stays what it is.
+    status_path = directory / offline_dagger.STATUS_FILE
+    if not status_path.is_file():
+        raise ValueError(f"{directory}: the recording never ended (no {offline_dagger.STATUS_FILE})")
+    status = json.loads(status_path.read_text())
+    if status.get("complete") is not True:
+        raise ValueError(f"{directory}: incomplete recording: {status.get('reason')}")
+    if (
+        manifest.get("hardware_execution") is True
+        and manifest.get("arm_effective_source", "publish_proxy") == "publish_proxy"
+    ):
+        # A live recording kept only what was published to the arm, never what its sender reported
+        # sending: that is not a record of the arm's commands, and it is not made an episode.
+        raise ValueError(f"{directory}: a hardware-executed recording without the arm sender's own reports")
+    if int(manifest.get("recording_format", 1)) < offline_dagger.RECORDING_FORMAT:
+        raise ValueError(
+            f"{directory}: recorded in format {manifest.get('recording_format', 1)}, before every row "
+            f"carried what format {offline_dagger.RECORDING_FORMAT} records of each tick (its cameras' "
+            "roles, clock domains, identities and reuse, when its hand state was established, and which "
+            "inference request each action came from); it is not re-read as if it had"
+        )
     return manifest, rows
 
 
@@ -84,15 +127,24 @@ def join_arm_commands(rows, manifest, sidecar):
     source = str(manifest.get("arm_effective_source", "publish_proxy"))
     stamp, command, valid = publish.copy(), requested.copy(), np.ones(len(rows), dtype=bool)
     if sidecar.is_file():
-        # A promised report that is missing or late leaves the tick without an arm command.
+        # A promised report that is missing, late, or of another command leaves the tick without an
+        # arm command. A tick the sender reports more than once keeps its earliest send.
         sent = {}
         for line in sidecar.read_text().splitlines():
             event = json.loads(line)
-            sent.setdefault(int(event["tick"]), event)  # the first send of that target
+            tick = int(event["tick"])
+            if tick not in sent or int(event["sent_monotonic_ns"]) < int(sent[tick]["sent_monotonic_ns"]):
+                sent[tick] = event
         command, valid = np.full((len(rows), 6), np.nan), np.zeros(len(rows), dtype=bool)
         for index, row in enumerate(rows):
             event = sent.get(int(row["tick"]))
-            if event is not None and 0 <= int(event["sent_monotonic_ns"]) - publish[index] <= ARM_COMMAND_MAX_AGE_NS:
+            if event is None:
+                continue
+            if not np.array_equal(np.asarray(event["limiter_input_q_rad"], dtype=np.float64), requested[index]):
+                raise ValueError(
+                    f"the arm send report of tick {int(row['tick'])} is of another command than the loop published"
+                )
+            if 0 <= int(event["sent_monotonic_ns"]) - publish[index] <= ARM_COMMAND_MAX_AGE_NS:
                 stamp[index] = int(event["sent_monotonic_ns"])
                 command[index] = event["q_rad"]
                 valid[index] = True
@@ -123,6 +175,16 @@ def build_arrays(directory, manifest, rows, episode_index):
     # read older than they were.
     timestamp = np.maximum.accumulate(np.maximum(hand_stamp, arm_stamp) - k) + k + 1
     arm_state_stamp = np.array([int(row.get("arm_state_stamp") or row["stamp"]) for row in rows], dtype=np.int64)
+    # The hand state is the backend's last acknowledged command. Its source time is when the loop
+    # took that acknowledgement: after that command was sent, before the next tick. A row whose
+    # hand state has no such time is not a valid row.
+    hand_state_stamp = np.array(
+        [int(row["hand_state_stamp"]) if row.get("hand_state_stamp") is not None else 0 for row in rows],
+        dtype=np.int64,
+    )
+    hand_feedback_valid = hand_state_stamp > 0
+    if np.any(hand_feedback_valid & ((hand_state_stamp > state_stamp) | (hand_state_stamp > hand_stamp))):
+        raise ValueError("a row's hand state was established after the tick it belongs to")
     observation = np.array([row["observation"] for row in rows], dtype=np.float64)  # canonical
     action = np.array([row["action"] for row in rows], dtype=np.float64)  # policy arm + SDK-user hand
     hand = np.array([row["hand"] for row in rows], dtype=np.float64)  # canonical hand target
@@ -139,11 +201,27 @@ def build_arrays(directory, manifest, rows, episode_index):
     generation = column("generation", np.int64)
     camera_stamp = np.array([row["camera_stamp"] for row in rows], dtype=np.int64)
     camera_index = column("camera_frame", np.int64)
-    camera_number = np.array(
-        [row.get("camera_frame_number") or [index, index] for index, row in zip(camera_index, rows, strict=True)],
-        dtype=np.int64,
+    # The cameras' own numbers and times as they were recorded, each row by role. Nothing stands in
+    # for a missing one: no row index for a frame number, no NaN for a device time.
+    roles = np.array([row.get("camera_role") or [None, None] for row in rows])
+    if not np.all(roles == [role for role, _ in ROLES]):
+        raise ValueError("every recorded row needs the camera roles head and right_wrist, in that order")
+    camera_number = column("camera_frame_number", np.int64)
+    camera_device_ms = column("camera_device_ms", np.float64)
+    if (camera_number < 0).any():
+        raise ValueError("every recorded row needs both cameras' frame numbers")
+    if not np.isfinite(camera_device_ms).all():
+        raise ValueError("every recorded row needs both cameras' device timestamps")
+    clocks = np.array([row.get("camera_clock") or [None, None] for row in rows])
+    if any(len(set(clocks[:, position])) != 1 or not clocks[0, position] for position in range(2)):
+        raise ValueError("every recorded row needs each camera's clock domain, the same for the whole episode")
+    # Which camera, by role: the serial every row of the episode names, or UNRECORDED when the
+    # rows name none (a recording made without it says so; nothing is guessed).
+    serials = np.array(
+        [[str(value) if value is not None else "" for value in row.get("camera_serial") or ["", ""]] for row in rows]
     )
-    camera_device_ms = np.array([row.get("camera_device_ms") or [np.nan, np.nan] for row in rows], dtype=np.float64)
+    if any(len(set(serials[:, position])) > 1 for position in range(2)):
+        raise ValueError("a camera's serial changed within the episode")
 
     arm_sent = arm_command.copy()
     arm_sent[~arm_valid] = np.nan
@@ -187,18 +265,18 @@ def build_arrays(directory, manifest, rows, episode_index):
         "hand_command_valid": ones,
         "hand_feedback_sdk_rad": policy_state[:, 6:],  # the hand state the policy was shown
         "hand_feedback_modes": np.full((n, 11), 7, dtype=np.int16),
-        "hand_feedback_source_timestamp_ns": state_stamp,
-        "hand_feedback_age_ns": timestamp - state_stamp,
+        "hand_feedback_source_timestamp_ns": hand_state_stamp,
+        "hand_feedback_age_ns": np.where(hand_feedback_valid, timestamp - hand_state_stamp, -1),
         "hand_feedback_sequence": k,
-        "hand_feedback_valid": ones,
+        "hand_feedback_valid": hand_feedback_valid,
         "hand_qpos_canonical_rad": observation[:, 6:],
-        "hand_feedback_canonical_valid": ones,
+        "hand_feedback_canonical_valid": hand_feedback_valid,
         "robot_qcmd_17d_rad": qcmd17,
         "robot_qcmd_17d_valid": arm_valid,  # the hand acknowledgement is always finite 11D
         "robot_desired_qcmd_17d_rad": desired17,
         "robot_desired_qcmd_17d_valid": ones,
         "robot_qpos_17d_rad": qpos17,
-        "robot_qpos_17d_valid": ones,
+        "robot_qpos_17d_valid": hand_feedback_valid,  # the arm half is always measured
         "tracking_valid": ones,
         "avp_anchored": ones,
         "motion_enabled": ones,
@@ -213,7 +291,7 @@ def build_arrays(directory, manifest, rows, episode_index):
         "writer_backlog": np.zeros(n, dtype=np.int64),
         "writer_drop_count": np.zeros(n, dtype=np.int64),
     }
-    for position, (_, prefix) in enumerate(ROLES):
+    for position, (role, prefix) in enumerate(ROLES):
         arrays.update(
             {
                 f"{prefix}_camera_host_timestamp_ns": camera_stamp[:, position],
@@ -222,6 +300,9 @@ def build_arrays(directory, manifest, rows, episode_index):
                 f"{prefix}_camera_age_ns": timestamp - camera_stamp[:, position],
                 f"{prefix}_camera_valid": ones,
                 f"{prefix}_rgb_frame_index": camera_index,
+                # The role this camera had, and the clock its device timestamps run on.
+                f"{prefix}_camera_role": np.asarray(role),
+                f"{prefix}_camera_device_clock": np.asarray(str(clocks[0, position])),
             }
         )
     for _, prefix in ROLES:
@@ -239,13 +320,13 @@ def build_arrays(directory, manifest, rows, episode_index):
     first = Path(directory) / "media" / "head" / "rgb" / f"{int(camera_index[0]):06d}.jpg"
     with Image.open(first) as image:
         width, height = image.size
-    for _, prefix in ROLES:
+    for position, (_, prefix) in enumerate(ROLES):
         arrays.update(
             {
                 f"{prefix}_camera_present": YES,
                 f"{prefix}_depth_present": NO,
                 f"{prefix}_camera_model": np.asarray("UNRECORDED"),
-                f"{prefix}_camera_serial": np.asarray("UNRECORDED"),
+                f"{prefix}_camera_serial": np.asarray(serials[0, position] or "UNRECORDED"),
                 f"{prefix}_camera_width": np.asarray(int(width), dtype=np.int32),
                 f"{prefix}_camera_height": np.asarray(int(height), dtype=np.int32),
                 f"{prefix}_camera_fps": np.asarray(0, dtype=np.int32),
@@ -279,9 +360,9 @@ def build_arrays(directory, manifest, rows, episode_index):
                 "SG100 hand uses SDK user-angle radians"
             ),
             "robot_qcmd_hand_domain": np.asarray(HAND_ACTION_DOMAIN),
-            "robot_qpos_semantics": np.asarray(
-                "measured robot joint state feedback; never inferred from desired command"
-            ),
+            "robot_qpos_semantics": np.asarray(QPOS_SEMANTICS),
+            "hand_state_source": np.asarray(HAND_STATE_SOURCE),
+            "arm_state_source": np.asarray(ARM_STATE_SOURCE),
             "dataset_status": np.asarray(DATASET_STATUS if live else "SYNTHETIC_TEST_ONLY"),
             "training_ready": NO,
             "hardware_execution": np.asarray(live, dtype=bool),
@@ -305,11 +386,32 @@ def build_arrays(directory, manifest, rows, episode_index):
     arrays["telemetry_publish_hz_effective"] = np.asarray(
         telemetry_rate_diagnostics(arrays)["telemetry_effective_hz"], dtype=np.float64
     )
+    # How the takeover ended and what its grasp mode stood on, in the arrays themselves: the curator and
+    # the export read them here, where the RAW identity's digest of the arrays covers them, and compare
+    # them with the sidecar beside the media. A takeover is never training-ready as recorded; whether its
+    # end was confirmed by a measured posture (``measured_posture``) or only by the session and this
+    # request's acknowledgement is what decides its formal use later, and it is stated, not inferred.
+    finish = _status(directory).get("finish") or {}
+    arrays.update(
+        {
+            "takeover_finish_basis": np.asarray(str(finish.get("finish_basis") or "none")),
+            "takeover_physical_confirmation": np.asarray(str(finish.get("physical_state") or "unknown")),
+            "takeover_mode_source_trusted": np.asarray(
+                (manifest.get("grasp_mode_source") or {}).get("trusted") is True, dtype=bool
+            ),
+        }
+    )
     arrays.update(FreshnessThresholds().as_metadata())
     return arrays
 
 
-def sidecar(manifest):
+def _status(directory):
+    """The recorder's status of the recording under ``directory``, or an empty dict without one."""
+    path = Path(directory) / offline_dagger.STATUS_FILE if directory is not None else None
+    return json.loads(path.read_text()) if path is not None and path.is_file() else {}
+
+
+def sidecar(manifest, directory=None):
     """What the AVP curator reads from the media directory; real and simulated takeovers differ in two flags."""
     return {
         "episode_tags": ["dagger"],
@@ -321,8 +423,21 @@ def sidecar(manifest):
         "hardware_execution": manifest.get("hardware_execution") is True,
         "robot_qcmd_hand_domain": HAND_ACTION_DOMAIN,
         "state_hand_domain": "canonical_rad",
+        "hand_state_source": HAND_STATE_SOURCE,
+        "arm_state_source": ARM_STATE_SOURCE,
+        "state_semantics": QPOS_SEMANTICS,
         "capture_source": CAPTURE_SOURCE,
         "arm_effective_source": manifest.get("arm_effective_source"),
+        # The inference request each recorded action came from, when the recording kept them.
+        "policy_request_log": "policy_requests.jsonl"
+        if (Path(directory) / "policy_requests.jsonl").is_file()
+        else None,
+        "camera_time_contract": manifest.get("camera_time_contract"),
+        # What the grasp mode stood on and how the end of the takeover was confirmed, in the recorder's
+        # own words. A live takeover that started without a trusted reading, or finished without a
+        # measured posture, says so here (by the user's requirement of 2026-12-17 it is not refused).
+        "grasp_mode_source": manifest.get("grasp_mode_source"),
+        "finish": _status(directory).get("finish"),
         "provenance_note": NOTE,
     }
 
@@ -349,10 +464,25 @@ def write_raw_episode(directory, raw_root):
         if report.errors:
             raise ValueError(f"{directory}: not a valid RAW v4 episode: " + "; ".join(report.errors))
         arrays["validation_quality"] = np.asarray(report.quality)
-        (pending / "metadata.json").write_text(json.dumps(sidecar(manifest), ensure_ascii=False) + "\n")
-        raw, _ = save_episode_atomic(raw_root, episode_index, arrays, pending)
+        (pending / "metadata.json").write_text(json.dumps(sidecar(manifest, directory), ensure_ascii=False) + "\n")
+        requests = directory / "policy_requests.jsonl"
+        if requests.is_file():  # the inference requests of the recorded actions, next to the media
+            shutil.copy2(requests, pending / requests.name)
+        raw, media = save_episode_atomic(raw_root, episode_index, arrays, pending)
     finally:
         shutil.rmtree(pending, ignore_errors=True)
+    # The identity of the recording, taken as it completes: what the curator, the export and the merge
+    # compare this RAW episode with from here on (sg100_teleop.data_collection.source_contract). A change
+    # to it afterwards is a refusal there, never a new identity.
+    identity = {
+        **contract.raw_identity(raw, media),
+        "stage": "recording",
+        "established_by": "scripts.biyi_real.dagger_raw.write_raw_episode",
+        "dataset_status": str(arrays["dataset_status"]),
+        "hardware_execution": manifest.get("hardware_execution") is True,
+        "simulation": manifest.get("simulation") is not False,
+    }
+    contract.recording_identity_path(raw).write_text(json.dumps(identity, sort_keys=True) + "\n")
     return raw
 
 

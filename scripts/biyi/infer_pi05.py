@@ -39,6 +39,13 @@ class Args:
     num_steps: int = 10
     host: str = "0.0.0.0"
     port: int = 8000
+    declared_grasp_mode: str | None = None
+    """The grasp mode the operator configured for this checkpoint's hand commands
+    (1 FREE, 2 HAND, 3 CLAW, 5 PINCH, 6 TWO_FINGER: the AVP grasp shapes, not SG100's MODE7). A
+    declaration, forwarded as one: the policy gives 17D actions and reports no grasp mode of its
+    own. It is advertised as ``declared_grasp_mode``; the robot client takes a trusted mode reading
+    over it when one stands, and without one a G7 hand takeover may start on it, after the client's
+    own --dagger-mode, recorded as untrusted (scripts/biyi_real/grasp_mode_source.py)."""
     seed: int | None = None
 
 
@@ -67,6 +74,7 @@ def main(args: Args) -> None:
         "model_action_dim": config.model.action_dim,
         "physical_action_dim": biyivla_policy.PHYSICAL_DIM,
         "observation_contract": "BIYIVLA-PI05-OPENPI",
+        "declared_grasp_mode": args.declared_grasp_mode,
         "rtc": False,
     }
     logging.info(

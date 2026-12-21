@@ -88,6 +88,13 @@ def create_rlds_dataloader(
 
 def main(config_name: str, max_frames: int | None = None):
     config = _config.get_config(config_name)
+    # Normalization statistics are the base demonstrations', taken over every element as training without
+    # labels reads them. A DAgger dataset is never read here: its rows carry the policy's arm commands and
+    # hand actions nobody labelled, which must not enter the statistics; training normalizes them with the
+    # base dataset's statistics (dagger_data_config). The plain reader also refuses a takeover dataset that
+    # was named as the base one.
+    if getattr(config, "dagger", None) is not None:
+        print("DAgger source named: statistics are computed over the base demonstrations only")
     data_config = config.data.create(config.assets_dirs, config.model)
 
     if data_config.rlds_data_dir is not None:

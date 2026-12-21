@@ -441,6 +441,13 @@ def train_loop(config: _config.TrainConfig):
         f"Using batch size per GPU: {effective_batch_size} (total batch size across {world_size} GPUs: {config.batch_size})"
     )
 
+    # A formal Stage-1 run reads only the dataset, the DAgger snapshot and the stats its manifest froze it to,
+    # checked here as well as by the launcher: the trainer can be started without the launcher.
+    if config.name == "pi05_biyi_stage1":
+        from scripts.biyi.training_runtime import bind_run
+
+        bind_run(config)
+
     # Pass the original batch size to data loader - it will handle DDP splitting internally
     loader, data_config = build_datasets(config)
     validation_loader, validation_identity = None, None
@@ -667,10 +674,12 @@ def train_loop(config: _config.TrainConfig):
                 pg["lr"] = lr_schedule(global_step)
 
             # Forward pass
+            source_terms = None
             if action_mask is None:
                 loss = _objective.stage1_loss(model, observation, actions)
             else:
                 core = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+                source_terms = {} if is_main else None  # what each source carried, for the log
                 loss = _objective.stage1_loss(
                     model,
                     observation,
@@ -679,6 +688,7 @@ def train_loop(config: _config.TrainConfig):
                     noise=core.sample_noise(actions.shape, actions.device),
                     time=core.sample_time(actions.shape[0], actions.device),
                     masked_training=True,
+                    details=source_terms,
                 )
             if config.name == "pi05_biyi_stage1" and not torch.isfinite(loss):
                 raise RuntimeError("Nonfinite loss; refusing optimizer update")
@@ -709,13 +719,16 @@ def train_loop(config: _config.TrainConfig):
 
             # Collect stats
             if is_main:
-                infos.append(
-                    {
-                        "loss": log_loss,
-                        "learning_rate": optim.param_groups[0]["lr"],
-                        "grad_norm": float(grad_norm) if isinstance(grad_norm, torch.Tensor) else grad_norm,
-                    }
-                )
+                info = {
+                    "loss": log_loss,
+                    "learning_rate": optim.param_groups[0]["lr"],
+                    "grad_norm": float(grad_norm) if isinstance(grad_norm, torch.Tensor) else grad_norm,
+                }
+                if source_terms:
+                    from scripts.biyi.training_metrics import source_weights
+
+                    info.update(source_weights(source_terms))
+                infos.append(info)
 
             if is_main and (global_step % config.log_interval == 0):
                 elapsed = time.time() - start_time
@@ -747,6 +760,10 @@ def train_loop(config: _config.TrainConfig):
                     }
                     if avg_grad_norm is not None:
                         log_payload["grad_norm"] = avg_grad_norm
+                    if any("weight/online_takeover" in info for info in infos):
+                        from scripts.biyi.training_metrics import mean_source_weights
+
+                        log_payload.update(mean_source_weights(infos))
                     if train_frames is not None:
                         from scripts.biyi.training_metrics import append_metrics
                         from scripts.biyi.training_metrics import exposure_metrics

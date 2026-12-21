@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import json
 import os
 from pathlib import Path
 import signal
 import sys
+import threading
 import time
 from typing import Any
 
@@ -23,9 +25,11 @@ from scripts.biyi_real import hand_hold
 from scripts.biyi_real import runtime
 from scripts.biyi_real.checkpoint_hand_backend import CheckpointSG100Backend
 from scripts.biyi_real.emergency_stop import DEFAULT_SNAPSHOT_DIR
+from scripts.biyi_real.emergency_stop import DEVICE_STOP_TIMEOUT_S
 from scripts.biyi_real.emergency_stop import EmergencyStopRequested
 from scripts.biyi_real.emergency_stop import finish_emergency_stop
 from scripts.biyi_real.emergency_stop import request_emergency_stop
+from scripts.biyi_real.emergency_stop import stop_devices
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_AVP_ROOT = Path("/home/khan/AVP-SG100")
@@ -41,7 +45,25 @@ REAL_STARTUP_ARM_Q_RAD = np.deg2rad(
 REAL_STARTUP_ARM_SPEED_PERCENT = 25
 # Grasp mode keys of the G7 session; g7_dagger checks them against the session's own table.
 DAGGER_MODE_KEYS = ("1", "2", "3", "5", "6")
-DAGGER_ONLY_ARGUMENTS = ("glove_port", "aperture_neutral_mm", "aperture_active_mm", "dagger_socket", "dagger_raw")
+CLOSURE_SOURCES = ("index_flexion", "aperture")
+# How old the RM65 measurement a takeover acts on may be, by its own receive time.
+ARM_FEEDBACK_MAX_AGE_NS = 100_000_000
+# One bound over the whole recording wrap-up of the cleanup, after the devices were stopped and
+# released. It covers the recorder's writer, the RAW archive and the media drain, each of which has
+# a smaller bound of its own; a wrap-up that has not ended by then is left as it is.
+RECORDING_WRAPUP_TIMEOUT_S = 170.0
+_NOT_READ = object()  # a device sample the caller has not read
+DAGGER_ONLY_ARGUMENTS = (
+    "glove_port",
+    "aperture_neutral_mm",
+    "aperture_active_mm",
+    "dagger_socket",
+    "dagger_raw",
+    "closure_source",
+    "closure_calibration",
+    "closure_evidence",
+    "dagger_mode",
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -131,31 +153,96 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="G7 SDK directory (default: $G7_SDK_DIR or ~/G7_sdk_1.2.8.7_linux_x86_64)",
     )
     group.add_argument("--glove-baudrate", type=int, default=921600)
+    group.add_argument(
+        "--closure-source",
+        choices=CLOSURE_SOURCES,
+        default=None,
+        help="Where the human's closure comes from (default index_flexion, the calibrated AVP "
+        "feature; aperture, the thumb tip - index tip distance, is an explicit choice)",
+    )
+    group.add_argument(
+        "--closure-calibration",
+        type=Path,
+        default=None,
+        help="Calibration of the closure feature for this hand; default uses AVP-SG100's own",
+    )
+    group.add_argument(
+        "--closure-evidence",
+        type=Path,
+        help="Record that the closure source is calibrated for this hand (make_closure_evidence.py); "
+        "without it no takeover starts",
+    )
     group.add_argument("--aperture-neutral-mm", type=float, help="Thumb tip - index tip distance of the open hand")
     group.add_argument("--aperture-active-mm", type=float, help="The same for the pinched hand")
     group.add_argument(
         "--dagger-mode",
         choices=DAGGER_MODE_KEYS,
-        default="5",
-        help="Grasp mode the hand is taken over in (default 5, PINCH)",
+        default=None,
+        help="The grasp mode a takeover starts in when no trusted mode source gives one: the operator's "
+        "configured mode (1 FREE, 2 HAND, 3 CLAW, 5 PINCH, 6 TWO_FINGER; the AVP grasp shapes, not "
+        "SG100's MODE7). With neither this nor a mode the policy server forwards, a run on a "
+        "terminal is asked once before the robot is enabled and a run without a terminal is refused",
     )
     group.add_argument("--dagger-socket", type=Path, help="Private Unix socket for the console; must not exist")
     group.add_argument("--dagger-raw", type=Path, help="Directory the takeover episodes are recorded under")
     return parser
 
 
-def _bootstrap_import_paths(avp_root: Path) -> None:
+def _avp_package(avp_root: Path) -> Path:
     avp_root = avp_root.expanduser().resolve()
-    if not (avp_root / "sg100_teleop").is_dir():
+    package = avp_root / "sg100_teleop"
+    if not (package / "__init__.py").is_file():
         raise FileNotFoundError(f"AVP-SG100 package not found under {avp_root}")
+    return package
+
+
+def _foreign_avp_modules(package: Path) -> list[str]:
+    """Loaded sg100_teleop modules that did not come from this checkout, by name and origin."""
+    foreign = []
+    for name, module in list(sys.modules.items()):
+        if name != "sg100_teleop" and not name.startswith("sg100_teleop."):
+            continue
+        origin = getattr(module, "__file__", None)
+        if origin is None or not Path(origin).resolve().is_relative_to(package):
+            foreign.append(f"{name} from {origin or 'a namespace package'}")
+    return foreign
+
+
+def _assert_avp_checkout(avp_root: Path) -> None:
+    """The sg100_teleop this process uses is the checkout --avp-root named, and nothing else."""
+    package = _avp_package(avp_root)
+    foreign = _foreign_avp_modules(package)
+    if foreign:
+        raise RuntimeError(
+            "sg100_teleop is loaded from another checkout than --avp-root "
+            f"{package.parent}: {'; '.join(foreign)}. Two AVP-SG100 versions are not mixed in one run."
+        )
+    sg100_teleop = sys.modules.get("sg100_teleop")
+    if sg100_teleop is None or not Path(sg100_teleop.__file__).resolve().is_relative_to(package):
+        raise RuntimeError(f"sg100_teleop was not imported from {package.parent}")
+
+
+def _bootstrap_import_paths(avp_root: Path) -> None:
+    """Put the AVP-SG100 checkout ``--avp-root`` names first, and refuse to run on another.
+
+    This runs before any argument check that needs sg100_teleop. A package of that name already
+    loaded from somewhere else is another checkout: it is refused, never used in its place.
+    """
+    package = _avp_package(avp_root)
+    foreign = _foreign_avp_modules(package)
+    if foreign:
+        raise RuntimeError(
+            "sg100_teleop is already loaded from another checkout than --avp-root "
+            f"{package.parent}: {'; '.join(foreign)}. Two AVP-SG100 versions are not mixed in one run."
+        )
     openpi_client_src = REPO_ROOT / "packages" / "openpi-client" / "src"
-    for path in (openpi_client_src, avp_root):
+    for path in (openpi_client_src, package.parent):
         value = str(path)
         if value not in sys.path:
             sys.path.insert(0, value)
 
 
-def _load_runtime_dependencies() -> dict[str, Any]:
+def _load_runtime_dependencies(avp_root: Path = DEFAULT_AVP_ROOT) -> dict[str, Any]:
     try:
         from openpi_client import image_tools
         from openpi_client import websocket_client_policy
@@ -169,6 +256,8 @@ def _load_runtime_dependencies() -> dict[str, Any]:
     from sg100_teleop.robot.rm65_real import RM65RealBackend
     from sg100_teleop.robot.sg100_sdk_driver import SG100SDKDriver
 
+    # What was imported is what --avp-root named, module by module.
+    _assert_avp_checkout(avp_root)
     return {
         "image_tools": image_tools,
         "WebsocketClientPolicy": websocket_client_policy.WebsocketClientPolicy,
@@ -194,7 +283,67 @@ def _validate_args(args: argparse.Namespace) -> None:
         return
     from scripts.biyi_real import g7_dagger
 
+    if args.closure_source is None:
+        args.closure_source = "index_flexion"
     g7_dagger.validate_arguments(args)
+
+
+def declared_grasp_mode(metadata: dict[str, Any]) -> str | None:
+    """The grasp mode the operator declared for the policy, as the policy server forwards it, or None.
+
+    A declaration (the console's --policy-grasp-mode), and nothing more: the policy gives 17D
+    actions and reports no grasp mode of its own. The G7 runner takes a trusted mode reading over it
+    when one stands; without one it is the second of the operator's configured modes a takeover may
+    start on, after --dagger-mode (scripts/biyi_real/grasp_mode_source.py, the user's requirement of
+    2026-12-17).
+    """
+    mode = metadata.get("declared_grasp_mode")
+    if mode is None:
+        return None
+    if mode not in DAGGER_MODE_KEYS:
+        raise ValueError(f"Server declared_grasp_mode must be one of {DAGGER_MODE_KEYS}, got {mode!r}")
+    return str(mode)
+
+
+DAGGER_MODE_NAMES = {"1": "FREE", "2": "HAND", "3": "CLAW", "5": "PINCH", "6": "TWO_FINGER"}
+NO_DAGGER_MODE_HINT = (
+    "--g7-dagger needs the grasp mode a takeover starts in: pass --dagger-mode {" + ", ".join(DAGGER_MODE_KEYS) + "} "
+    "(5 is the motor task's pinch; the AVP grasp shapes, not SG100's MODE7), or choose the mode on the console "
+    "(its --dagger-mode, or --policy-grasp-mode)"
+)
+
+
+def choose_dagger_mode(args: argparse.Namespace, metadata: dict[str, Any], *, interactive: bool, ask=input) -> None:
+    """Settle the grasp mode a takeover of this run starts in, once, while the task is prepared.
+
+    A trusted mode reading, when a source gives one, decides at the takeover itself. This is the
+    operator's configured mode for when none does, in the order the product asks for: ``--dagger-mode``,
+    then the mode the policy server forwards of the console's (``declared_grasp_mode``). With neither,
+    no mode is chosen on the operator's behalf: a run that has a terminal is asked here, once, before
+    any device is connected -- never in the control loop, where nothing may wait for a person -- and a
+    run without one (started by the console, or by a script) is refused now, with the hint, instead of
+    blocking after the robot runs or guessing a mode. FREE is taken only when the operator names it.
+    """
+    if not args.g7_dagger or args.dagger_mode is not None or declared_grasp_mode(metadata) is not None:
+        return
+    if not interactive:
+        raise ValueError(NO_DAGGER_MODE_HINT)
+    print("[G7-DAGGER] no grasp mode is configured for the takeover and no trusted source gives one.")
+    for _ in range(3):
+        answer = str(
+            ask(
+                "G7 接管模式（AVP 抓握形态，不是 SG100 的 MODE7）: 1 自由 FREE, 2 全握 HAND, 3 三指 CLAW, "
+                "5 捏取 PINCH（电机任务）, 6 双指 TWO_FINGER; 回车退出: "
+            )
+        ).strip()
+        if answer in DAGGER_MODE_KEYS:
+            args.dagger_mode = answer
+            print(
+                f"[G7-DAGGER] takeover mode {answer} ({DAGGER_MODE_NAMES[answer]}), chosen by the operator", flush=True
+            )
+            return
+        print("[G7-DAGGER] not a grasp mode; answer with one digit of 1, 2, 3, 5 or 6")
+    raise ValueError(NO_DAGGER_MODE_HINT)
 
 
 def validate_server_metadata(metadata: dict[str, Any]) -> bool:
@@ -226,6 +375,115 @@ def _make_startup_hand_q() -> np.ndarray:
     return q
 
 
+def _part(problems, **fields):
+    """One device as its checks found it: each problem by name, whether any stands, and which."""
+    return dict(fields, ok=all(problems.values()), failed=[name for name, stands in problems.items() if not stands])
+
+
+def _arm_health(backend, clock, state=_NOT_READ):
+    """The RM65 as its checks found it.
+
+    ``state`` is the sample the tick's observation was built from when the caller has it: the health
+    is then that of the very sample the policy was shown, and its own receive time is its age. Without
+    it the backend's cache is read here, once.
+    """
+    if getattr(backend, "offline_simulation", False):
+        return {"ok": True, "failed": [], "simulated": True, "feedback_received_ns": None}
+    if state is _NOT_READ:
+        state = backend.joint_state() if backend is not None else None
+    now_ns = clock()  # after the read: a sample can be newer than a time taken before it
+    received = getattr(state, "received_monotonic_ns", None) if state is not None else None
+    q = getattr(state, "q_rad", None) if state is not None else None
+    try:
+        finite = (
+            q is not None
+            and np.asarray(q, dtype=np.float64).shape == (runtime.ARM_DIM,)
+            and bool(np.isfinite(np.asarray(q, dtype=np.float64)).all())
+        )
+    except (TypeError, ValueError):
+        finite = False
+    age = None if received is None else now_ns - int(received)
+    controller_error = getattr(state, "controller_error", None) if state is not None else None
+    return _part(
+        {
+            "RM65 feedback invalid": state is not None and bool(getattr(state, "valid", False)),
+            "RM65 feedback not finite 6D": finite,
+            "RM65 feedback stale": age is not None and 0 <= age <= ARM_FEEDBACK_MAX_AGE_NS,
+            "RM65 controller error": controller_error == 0,
+            "RM65 not enabled": bool(getattr(backend, "enabled", False)),
+            "RM65 sender thread down": getattr(backend, "sender_alive", False) is True,
+        },
+        simulated=False,
+        feedback_received_ns=None if received is None else int(received),
+        feedback_age_ns=age,
+        controller_error=controller_error,
+    )
+
+
+def _hand_health(backend, clock, feedback=_NOT_READ):
+    """What the checkpoint hand backend checks before it sends, read without sending.
+
+    ``feedback`` is the sample the tick's observation was built from when the hand state came from a
+    measurement; without it (the hand state is the command proxy) the driver's cache is read here,
+    once, and that one sample is judged.
+    """
+    if getattr(backend, "offline_simulation", False):
+        return {"ok": True, "failed": [], "simulated": True}
+    driver = getattr(backend, "driver", None)
+    if feedback is _NOT_READ:
+        feedback = None
+        read = getattr(driver, "read_feedback", None)
+        if callable(read):
+            try:
+                feedback = read()
+            except Exception:
+                feedback = None
+    now_ns = clock()  # after the read: a sample can be newer than a time taken before it
+    received = getattr(feedback, "received_monotonic_ns", None) if feedback is not None else None
+    modes = getattr(feedback, "joint_modes", None) if feedback is not None else None
+    stall = int(getattr(backend, "feedback_stall_ns", 100_000_000))
+    try:
+        diagnostics = driver.diagnostics if driver is not None else {}
+        work_mode = int(diagnostics.get("vendor_work_mode", 0)) if isinstance(diagnostics, dict) else 0
+    except Exception:
+        work_mode = None
+    return _part(
+        {
+            "hand backend not enabled": bool(getattr(backend, "enabled", False)),
+            "hand not anchored": bool(getattr(backend, "anchored", False)),
+            "hand estopped": not bool(getattr(backend, "estopped", False)),
+            "hand driver fault or serial closed": (
+                getattr(driver, "fault_active", True) is False and getattr(driver, "serial_open", False) is True
+            ),
+            "hand feedback invalid": feedback is not None and bool(getattr(feedback, "valid", False)),
+            "hand feedback stale": received is not None and 0 <= now_ns - int(received) <= stall,
+            "hand joints not all MODE7": tuple(modes or ()) == (7,) * runtime.HAND_DIM,
+            "hand not in realtime mode": work_mode == 0,
+        },
+        simulated=False,
+        feedback_received_ns=None if received is None else int(received),
+    )
+
+
+def _device_health(
+    arm_backend, hand_backend, clock=time.monotonic_ns, *, arm_feedback=_NOT_READ, hand_feedback=_NOT_READ
+):
+    """What a tick may rely on, read from the devices themselves: the RM65's measured feedback and
+    its own receive time, validity, controller error, enable state and sender thread; the hand's
+    backend and driver state.
+
+    ``arm_feedback`` and ``hand_feedback`` are the samples the tick's observation was built from: the
+    pose, its time, its validity and the controller error are then those of one sample, the one the
+    policy was shown. The tick's time never stands in for a measurement's, and a device that does not
+    answer is not healthy. The policy's own path does not use this."""
+    parts = {
+        "arm": _arm_health(arm_backend, clock, arm_feedback),
+        "hand": _hand_health(hand_backend, clock, hand_feedback),
+    }
+    reasons = [f"{name}: {', '.join(part['failed'])}" for name, part in parts.items() if part["failed"]]
+    return dict(parts, healthy=not reasons, reason=None if not reasons else "; ".join(reasons))
+
+
 def _make_observation(
     *,
     arm_backend: Any,
@@ -238,6 +496,7 @@ def _make_observation(
     hand_driver: Any = None,
     hand_state_source: str = "checkpoint_command_proxy",
     include_offline_frames: bool = False,
+    hand_state_stamp: int | None = None,
 ) -> tuple[dict[str, Any], str]:
     now_ns = time.monotonic_ns()
     arm_feedback = arm_backend.joint_state()
@@ -249,6 +508,7 @@ def _make_observation(
 
     hand_source = "checkpoint_command_proxy"
     hand_q = np.asarray(hand_state_proxy, dtype=np.float64)
+    hand_feedback = None  # the measured hand sample, when the hand state came from one
     if hand_state_source == "sdk_mode7_feedback":
         feedback = hand_driver.read_feedback() if hand_driver is not None else None
         if feedback is None or not feedback.valid or tuple(feedback.joint_modes or ()) != (7,) * 11:
@@ -259,6 +519,7 @@ def _make_observation(
         if hand_q.shape != (11,) or not np.all(np.isfinite(hand_q)):
             raise RuntimeError("g05 SG100 measured feedback is not finite 11D")
         hand_source = "sdk_mode7_feedback"
+        hand_feedback = feedback
     elif hand_state_source != "checkpoint_command_proxy":
         raise ValueError(f"Unsupported hand_state_source: {hand_state_source!r}")
 
@@ -281,10 +542,87 @@ def _make_observation(
         "prompt": prompt,
     }
     if include_offline_frames:
+        # When this observation was built, by the loop's clock: what a request's own time is.
+        observation["_offline_observation_ns"] = now_ns
         observation["_offline_camera_frames"] = (head, wrist)
-        # When the measured arm state the policy is shown had arrived; the DAgger recorder keeps it.
+        # Which camera each frame came from: a shared camera service's frames carry their serial, a
+        # directly attached camera's do not, and its camera object does.
+        observation["_offline_camera_serials"] = tuple(
+            getattr(frame, "serial", None) or getattr(camera, "serial", None)
+            for frame, camera in ((head, head_camera), (wrist, wrist_camera))
+        )
+        # When the measured arm state the policy is shown had arrived, and when its hand state (the
+        # backend's last acknowledged command) was established; the DAgger recorder keeps both.
         observation["_offline_arm_state_stamp"] = getattr(arm_feedback, "received_monotonic_ns", None)
+        observation["_offline_hand_state_stamp"] = hand_state_stamp
+        # The one sample of each device this observation was built from. The tick's device health is
+        # read from these, so it is the health of what the policy was shown, with that sample's own
+        # time: no second read, and no newer time on an older pose. A hand shown as a command proxy
+        # has no sample here: the health reads the driver's cache once itself.
+        observation["_offline_arm_feedback"] = arm_feedback
+        observation["_offline_hand_feedback"] = _NOT_READ if hand_feedback is None else hand_feedback
     return observation, hand_source
+
+
+OFFLINE_KEYS = (
+    "_offline_camera_frames",
+    "_offline_camera_serials",
+    "_offline_arm_feedback",
+    "_offline_hand_feedback",
+    "_offline_arm_state_stamp",
+    "_offline_hand_state_stamp",
+    "_offline_observation_ns",
+)
+
+
+def frame_serial(frame, position, serials):
+    """Which camera ``frame`` came from: its own serial when it carries one, else the one the loop
+    kept beside it (``serials``, per frame), else nothing."""
+    own = getattr(frame, "serial", None)
+    if own is not None:
+        return str(own)
+    if serials is not None and position < len(serials) and serials[position] is not None:
+        return str(serials[position])
+    return None
+
+
+def policy_request_info(result, frames, *, rtc=None, observation_ns=None, serials=None) -> dict:
+    """What is kept of one inference request, for the rows that execute its actions.
+
+    No images. The state the policy was shown and the identity and times of the camera frames it
+    was shown, when its observation was built, when the request was made and when the answer came.
+    One record a request, however many rows execute its actions. ``result`` is the worker's
+    ``InferenceResult``; ``frames``, ``serials`` and ``observation_ns`` are the camera frames, the
+    serials of the cameras they came from, and the time of the very observation that was submitted,
+    kept by the loop when it built it (they are not sent).
+    """
+    request = result.request
+    observation = request.observation
+    state = np.asarray(observation["state"], dtype=np.float64).ravel()
+    return {
+        "policy_request_id": int(request.request_id),
+        "request_tick": int(request.request_tick),
+        "request_ns": int(request.submitted_ns),
+        "observation_ns": None if observation_ns is None else int(observation_ns),
+        "state": state.tolist(),
+        "cameras": [
+            {
+                "role": str(frame.role),
+                "serial": frame_serial(frame, position, serials),
+                "frame_number": int(frame.frame_number),
+                "device_timestamp_ms": float(frame.device_timestamp_ms),
+                "device_clock": str(frame.device_clock),
+                "host_receive_monotonic_ns": int(frame.host_receive_monotonic_ns),
+            }
+            for position, frame in enumerate(frames)
+        ],
+        "response_ns": int(result.completed_ns),
+        "latency_ns": int(result.completed_ns - request.submitted_ns),
+        # Real-time chunking: the rows of the current chunk the policy was shown as its prefix, and
+        # the delay it was told to assume. None for a plain request.
+        "rtc": rtc,
+        "error": None if result.error is None else f"{type(result.error).__name__}: {result.error}",
+    }
 
 
 def _wait_until(deadline_ns: int) -> None:
@@ -300,15 +638,26 @@ def _run_control_loop(*, offline_dagger=None, **kwargs) -> None:
         for name in ("arm_backend", "hand_backend", "head_camera", "wrist_camera"):
             if getattr(kwargs[name], "offline_simulation", False) is not True:
                 raise RuntimeError("Offline DAgger requires simulated devices; live mapping is unverified")
+    live = getattr(offline_dagger, "live", False)
     try:
         _execute_control_loop(offline_dagger=offline_dagger, **kwargs)
-    finally:
+    except BaseException as exc:
         if offline_dagger is not None:
-            # The last published target is reported after its send; collect it before closing.
-            drain = getattr(kwargs["arm_backend"], "drain_command_events", None)
-            if drain is not None:
-                offline_dagger.record_arm_events(drain())
-            offline_dagger.close()
+            # Why the loop ended, latched in memory before anything else: the recording's status
+            # says it. Nothing is written and nothing waits here. A live recording is ended by
+            # main()'s cleanup, after the devices were stopped.
+            offline_dagger.loop_ending(f"{type(exc).__name__}: {exc}")
+        raise
+    finally:
+        if offline_dagger is not None and not live:
+            # Simulated devices only: there is nothing to stop first, and the recorder finishes here.
+            try:
+                # The last published target is reported after its send; collect it before closing.
+                drain = getattr(kwargs["arm_backend"], "drain_command_events", None)
+                if drain is not None:
+                    offline_dagger.record_arm_events(drain())
+            finally:
+                offline_dagger.close()
 
 
 def _execute_control_loop(
@@ -337,6 +686,11 @@ def _execute_control_loop(
     last_hand_reason: str | None = None
     last_hold_count = 0
     last_hold_engaged = False
+    hand_state_stamp: int | None = None  # when the hand state proxy took its current value
+    inflight_frames: tuple = ()  # the camera frames of the observation of the request in flight
+    inflight_serials: tuple | None = None  # the serials of the cameras those frames came from
+    inflight_observed_ns: int | None = None  # when that observation was built
+    inflight_rtc: dict | None = None  # what that request was told of real-time chunking
 
     while args.max_control_steps == 0 or completed_steps < args.max_control_steps:
         _wait_until(next_tick_ns)
@@ -354,7 +708,18 @@ def _execute_control_loop(
             actual_delay = chunk_buffer.install_response(
                 actions,
                 request_tick=inference_result.request.request_tick,
+                # What is known of this request, for a recording; the ordinary path keeps nothing.
+                source=None
+                if offline_dagger is None
+                else policy_request_info(
+                    inference_result,
+                    inflight_frames,
+                    rtc=inflight_rtc,
+                    observation_ns=inflight_observed_ns,
+                    serials=inflight_serials,
+                ),
             )
+            inflight_frames, inflight_serials, inflight_observed_ns, inflight_rtc = (), None, None, None
             policy_timing = (inference_result.response or {}).get("policy_timing", {})
             print(
                 "[POLICY] installed chunk",
@@ -365,6 +730,9 @@ def _execute_control_loop(
             )
 
         if not worker.inflight and chunk_buffer.request_due(args.open_loop_horizon):
+            # A recording keeps what the policy was shown with its request: the observation is built
+            # with the recorder's fields and they are taken out again before anything is sent.
+            keep = offline_dagger is not None
             observation, hand_source = _make_observation(
                 arm_backend=arm_backend,
                 hand_state_proxy=hand_state_proxy,
@@ -375,7 +743,15 @@ def _execute_control_loop(
                 resize_images=resize_images,
                 hand_driver=hand_driver,
                 hand_state_source=hand_state_source,
+                include_offline_frames=keep,
             )
+            inflight_frames, inflight_serials, inflight_observed_ns = (), None, None
+            if keep:
+                inflight_frames = observation.pop("_offline_camera_frames")
+                inflight_serials = observation.pop("_offline_camera_serials", None)
+                inflight_observed_ns = observation.pop("_offline_observation_ns", None)
+                for key in OFFLINE_KEYS:
+                    observation.pop(key, None)  # the policy server is sent none of the recorder's fields
             if rtc_enabled:
                 prefix = chunk_buffer.remaining
                 if len(prefix) == 0:
@@ -391,6 +767,11 @@ def _execute_control_loop(
             request = worker.submit(
                 observation,
                 request_tick=chunk_buffer.executed_total,
+            )
+            inflight_rtc = (
+                None
+                if not keep or not rtc_enabled
+                else {"prefix_rows": int(len(prefix)), "inference_delay": int(predicted_delay)}
             )
             print(
                 "[POLICY] request",
@@ -432,7 +813,21 @@ def _execute_control_loop(
                 include_offline_frames=True,
                 hand_driver=hand_driver,
                 hand_state_source=hand_state_source,
+                hand_state_stamp=hand_state_stamp,
             )
+            # The health of this tick is read from the very samples the observation was built from:
+            # the state the policy was shown and the health it is judged by are of one sample of each
+            # device, and that sample's own time is its age.
+            observation["_offline_device_health"] = _device_health(
+                arm_backend,
+                hand_backend,
+                time.monotonic_ns,
+                arm_feedback=observation.pop("_offline_arm_feedback"),
+                hand_feedback=observation.pop("_offline_hand_feedback"),
+            )
+            # Which inference request the action of this tick comes from, and which row of its chunk.
+            observation["_offline_policy_source"] = chunk_buffer.last_action_source
+            observation.pop("_offline_observation_ns", None)
             selected = np.asarray(
                 offline_dagger.select(time.monotonic_ns(), np.concatenate((arm_q, hand_q)), observation),
                 dtype=np.float64,
@@ -442,6 +837,13 @@ def _execute_control_loop(
             if not np.array_equal(selected[:6], arm_q):
                 raise RuntimeError("G7 has no arm command authority")
             hand_q = selected[6:]
+            # The selection took time. Whether the devices still take a command is read again from
+            # their live state before anything is sent: a device that stopped meanwhile, by its own
+            # watchdog or by a stop, gets no command from this tick.
+            if not arm_backend.enabled or getattr(arm_backend, "sender_alive", True) is not True:
+                raise RuntimeError("RM65 is not streaming; this tick's command is not sent")
+            if not hand_backend.enabled:
+                raise RuntimeError("hand backend is not enabled; this tick's command is not sent")
 
         # Arm values are RM65 radians. Hand values remain in the checkpoint's
         # SG100 SDK-user-radian domain through the vendor API boundary.
@@ -461,6 +863,9 @@ def _execute_control_loop(
                 hand_state_proxy[:] = hand_result.effective_checkpoint_qcmd_rad
                 last_hand_reason = None
                 if offline_dagger is not None:
+                    # After the acknowledgement: the hand state the next observation carries is this
+                    # command, established now, after it was sent.
+                    hand_state_stamp = time.monotonic_ns()
                     offline_dagger.committed(
                         hand_result,
                         arm_q,
@@ -491,10 +896,120 @@ def _execute_control_loop(
             )
 
 
+def _stop_devices(arm_backend, hand_backend, hand_driver, emit=print) -> list[BaseException]:
+    """The motion stop of both devices: ``emergency_stop.stop_devices``. Motion is refused in memory
+    on both sides before any device call; then the hand's stop and the arm's stop each run in a
+    thread of their own, the hand first by a short grace, so a stop that blocks never holds the
+    other. A stop that has not returned is unconfirmed, never reported as stopped.
+
+    The report is what these calls returned: the console may call the robot stopped on it, never on
+    the exit of this process alone. It is not evidence that either device stands still.
+    """
+    _, failures = stop_devices(arm_backend, hand_backend, hand_driver, emit=emit)
+    return failures
+
+
+def _release_devices(
+    arm_backend, hand_driver, emit=print, timeout_s=DEVICE_STOP_TIMEOUT_S
+) -> tuple[dict, list[BaseException]]:
+    """Let go of both devices, each in a thread of its own and bounded. This comes after the stop.
+
+    Returns what each device's disconnect said (``ok``, ``failed``, ``unconfirmed`` or
+    ``not_connected``) and what failed. A disconnect that has not returned within ``timeout_s`` is
+    unconfirmed: whether the device was released is then unknown, and the run does not end as a
+    clean stop.
+    """
+    failures: list[BaseException] = []
+    released = {"hand": "not_connected", "arm": "not_connected"}
+
+    def release(side, call):
+        try:
+            call()
+        except Exception as exc:
+            released[side] = "failed"
+            failures.append(exc)
+            emit(f"[REAL-{side.upper()}] disconnect failed: {exc}", flush=True)
+        else:
+            released[side] = "ok"
+            emit(f"[REAL-{side.upper()}] disconnected", flush=True)
+
+    threads = []
+    if hand_driver is not None:
+        released["hand"] = "unconfirmed"
+        threads.append(
+            (
+                "hand",
+                threading.Thread(
+                    target=release, args=("hand", hand_driver.disconnect), name="hand-release", daemon=True
+                ),
+            )
+        )
+    if arm_backend is not None:
+        released["arm"] = "unconfirmed"
+        threads.append(
+            (
+                "arm",
+                threading.Thread(target=release, args=("arm", arm_backend.disconnect), name="arm-release", daemon=True),
+            )
+        )
+    for _, thread in threads:
+        thread.start()
+    for side, thread in threads:
+        thread.join(timeout_s)
+        if thread.is_alive():
+            problem = (
+                f"{side}: the disconnect did not return within {timeout_s:g} s; whether it was released is unknown"
+            )
+            emit("[WEB-CONTROL] release_unconfirmed " + json.dumps({"side": side, "error": problem}), flush=True)
+            failures.append(RuntimeError(problem))
+    return released, failures
+
+
+def _wrap_up_recording(
+    dagger, arm_backend, report, emit=print, timeout_s=RECORDING_WRAPUP_TIMEOUT_S
+) -> list[BaseException]:
+    """The takeover's recording once the devices were stopped and released: on a thread of its own,
+    under one bound over all of it.
+
+    The last published target's send report is collected first, from the backend's memory. Then the
+    runner ends the recording and closes. A wrap-up that has not ended by ``timeout_s`` is left as
+    the daemon threads it is: nothing else waits for it, and the recording says it is incomplete.
+    """
+    failures: list[BaseException] = []
+
+    def wrap_up():
+        hook = getattr(dagger, "hook", None)
+        try:
+            drain = getattr(arm_backend, "drain_command_events", None)
+            if drain is not None and hook is not None:
+                # The last published target is reported after its send; nothing sends any more.
+                dagger.record_arm_events(drain())
+        except Exception as exc:
+            failures.append(exc)
+            emit(f"[G7-DAGGER] the last send reports were not kept: {exc}", flush=True)
+        try:
+            dagger.devices_stopped(report)
+            dagger.close()
+        except Exception as exc:
+            failures.append(exc)
+            emit(f"[G7-DAGGER] close failed: {exc}", flush=True)
+
+    thread = threading.Thread(target=wrap_up, name="g7-dagger-recording", daemon=True)
+    thread.start()
+    thread.join(timeout_s)
+    if thread.is_alive():
+        emit(
+            f"[G7-DAGGER] the recording did not finish within {timeout_s:g} s; it is left as it is, incomplete",
+            flush=True,
+        )
+    return failures
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
-    _validate_args(args)
+    # The named AVP-SG100 checkout comes first: the G7 argument checks import from it.
     _bootstrap_import_paths(args.avp_root)
+    _validate_args(args)
     if args.no_station_lock:
         from sg100_teleop.control.station_authority import waive_station_lock
 
@@ -519,12 +1034,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     hand_backend = None
     hand_state_proxy = None
     dagger = None
+    stopped: dict = {}  # what the devices' stop said, when the emergency stop did it before the cleanup
+
+    def devices_stopped(report, failures):
+        stopped["report"], stopped["failures"] = report, failures
+
     previous_emergency_handler = signal.signal(signal.SIGUSR1, request_emergency_stop)
+    # A termination signal ends the run the way the emergency button does: the devices are stopped
+    # first. Left to its default action it would end the process with the arm on its last target.
+    previous_termination = {
+        number: signal.signal(number, request_emergency_stop) for number in (signal.SIGTERM, signal.SIGHUP)
+    }
 
     try:
         if args.camera_url:
             print("[WEB-CONTROL] emergency_ready", flush=True)
-        deps = _load_runtime_dependencies()
+        deps = _load_runtime_dependencies(args.avp_root)
         from sg100_teleop.control.station_authority import require_motion
 
         authority = require_motion("inference")
@@ -541,6 +1066,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         resize_images = bool(metadata.get("resize_images", True))
         hand_state_source = metadata.get("hand_state_source", "checkpoint_command_proxy")
         family = metadata.get("model_family", "pi05")
+        # The takeover's mode, once, while the task is prepared: before a camera or a device is opened.
+        choose_dagger_mode(args, metadata, interactive=bool(sys.stdin and sys.stdin.isatty()))
         hold = None
         if args.hand_hold:
             # The presets are the motor task-1 ones; leave every other model family unchanged.
@@ -664,7 +1191,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                 if measured is not None and measured.valid
                 else np.asarray(REAL_STARTUP_ARM_Q_RAD, dtype=np.float64)
             )
-            dagger = g7_dagger.start(args, hand_backend=hand_backend, hand_sdk_user=hand_state_proxy, home_arm=home_arm)
+            dagger = g7_dagger.start(
+                args,
+                hand_backend=hand_backend,
+                hand_sdk_user=hand_state_proxy,
+                home_arm=home_arm,
+                server_declared_mode=declared_grasp_mode(metadata),
+            )
 
         initial_observation, hand_source = _make_observation(
             arm_backend=arm_backend,
@@ -676,7 +1209,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             resize_images=resize_images,
             hand_driver=hand_driver,
             hand_state_source=hand_state_source,
+            include_offline_frames=args.g7_dagger,
         )
+        initial_frames = initial_observation.pop("_offline_camera_frames", ())
+        initial_serials = initial_observation.pop("_offline_camera_serials", None)
+        initial_observed_ns = initial_observation.pop("_offline_observation_ns", None)
+        for key in OFFLINE_KEYS:
+            initial_observation.pop(key, None)  # the policy server is sent none of the recorder's fields
         initial_request = worker.submit(initial_observation, request_tick=0)
         print(
             "[POLICY] waiting for initial action chunk with hardware command authority disabled;",
@@ -688,7 +1227,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             raise RuntimeError("Initial policy response ID mismatch")
 
         chunk_buffer = runtime.ActionChunkBuffer(action_horizon)
-        chunk_buffer.install_initial(initial_actions)
+        chunk_buffer.install_initial(
+            initial_actions,
+            source=None
+            if not args.g7_dagger
+            else policy_request_info(
+                initial_result, initial_frames, observation_ns=initial_observed_ns, serials=initial_serials
+            ),
+        )
         latency = runtime.LatencyEstimator(CONTROL_HZ)
         latency.observe(initial_result.latency_s)
         print(
@@ -728,12 +1274,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
     except EmergencyStopRequested:
         try:
+            # The devices' stop is in there, before the snapshot is saved and before the Ctrl-C.
             finish_emergency_stop(
                 arm_backend=arm_backend,
                 hand_backend=hand_backend,
                 hand_driver=hand_driver,
                 hand_command=hand_state_proxy,
                 directory=args.emergency_snapshot_dir,
+                on_stopped=devices_stopped,
             )
         except KeyboardInterrupt:
             print("\n[REAL] Emergency handler finished; Ctrl-C received; stopping", flush=True)
@@ -746,45 +1294,56 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(f"\n[G7-DAGGER] console ended the run ({exc}); stopping", flush=True)
     finally:
         signal.signal(signal.SIGUSR1, signal.SIG_IGN)
-        if dagger is not None:
-            # Recording, socket and glove go first, while the hand still holds its last command.
-            try:
-                dagger.close()
-            except Exception as exc:
-                print(f"[G7-DAGGER] close failed: {exc}", flush=True)
-        if chunk_buffer is not None:
-            chunk_buffer.discard()
-        # Cleanup must still run if persistent authority storage has failed.
+        # A second Ctrl-C must not cut the cleanup short; every wait in it is bounded.
+        previous_interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        failures: list[BaseException] = []
         try:
-            if authority is not None:
-                authority.begin_release()
-        except (OSError, ValueError, KeyError, RuntimeError) as exc:
-            print(f"[STATION] recovery required: {exc}", flush=True)
-        # Preserve AVP-SG100's shutdown order and methods exactly.
-        if hand_driver is not None:
+            # 1. Motion stops first. Nothing about the recording, the console, the glove or the
+            #    station lease comes before it, and a device whose stop blocks never holds the other.
+            #    An emergency stop already did it, before anything here: it is not done twice.
+            if "report" in stopped:
+                report, failures = stopped["report"], list(stopped["failures"])
+            else:
+                report, failures = stop_devices(arm_backend, hand_backend, hand_driver)
+            # 2. Let go of the devices, each in a thread of its own and bounded.
+            released, release_failures = _release_devices(arm_backend, hand_driver)
+            failures += release_failures
+            # 3. Only now the lease, carrying what the stop and the release said. The devices are
+            #    stopped and released even if its storage failed; a lease that could not say so
+            #    stays as it is on disk, taken, and the run does not end as a clean stop.
             try:
-                if hand_backend is not None:
-                    hand_backend.set_enabled(False)
-            finally:
-                try:
-                    hand_driver.stop()
-                finally:
-                    hand_driver.disconnect()
-            print("[REAL-HAND] disconnected")
-        if arm_backend is not None:
-            try:
-                arm_backend.set_enabled(False)
-                arm_backend.stop_smooth()
-            finally:
-                arm_backend.disconnect()
-            print("[REAL-ARM] disconnected")
-        if wrist_camera is not None:
-            wrist_camera.stop()
-        if head_camera is not None:
-            head_camera.stop()
-        if worker is not None:
-            worker.close()
-        signal.signal(signal.SIGUSR1, previous_emergency_handler)
+                if authority is not None:
+                    try:
+                        authority.begin_release(devices_stopped=report, released=released)
+                    finally:
+                        # The lock itself is let go whatever became of the state: what stays is the
+                        # state on disk, which nobody can take without the recovery.
+                        close_lease = getattr(authority, "close", None)
+                        if callable(close_lease):
+                            close_lease()
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                print(f"[STATION] recovery required: {exc}", flush=True)
+                failures.append(exc)
+            # 4. The takeover's recording, console socket and glove: after all of that, on a thread
+            #    of its own under one bound. A recording that does not finish holds nothing up.
+            if dagger is not None:
+                failures += _wrap_up_recording(dagger, arm_backend, report)
+            if chunk_buffer is not None:
+                chunk_buffer.discard()
+            if wrist_camera is not None:
+                wrist_camera.stop()
+            if head_camera is not None:
+                head_camera.stop()
+            if worker is not None:
+                worker.close()
+        finally:
+            signal.signal(signal.SIGINT, previous_interrupt)
+            signal.signal(signal.SIGUSR1, previous_emergency_handler)
+            for number, handler in previous_termination.items():
+                signal.signal(number, handler)
+        if failures:
+            # A device the cleanup could not stop or release: the run does not end as a clean stop.
+            raise failures[0]
 
 
 if __name__ == "__main__":

@@ -250,7 +250,60 @@ def dagger_identity(environment=None):
     )
 
 
+def bind_run(config):
+    """A formal run trains only on what it was frozen on.
+
+    The launcher wrote the run's manifest before the trainer started: the base dataset, the DAgger snapshot
+    and the normalization stats it froze the run to. The trainer can also be started without the launcher,
+    so it reads the manifest itself and finds those identities with the functions the launcher used
+    (``store.dataset_identity``, ``store.dagger_identity``): a dataset, a snapshot or a stats file that is not
+    the one the run was frozen on is refused here, on a fresh run and on a resumed one alike. A run without a
+    manifest was not frozen by a launcher; nothing is compared for it, and the loader still checks what the
+    datasets say of themselves and of their locks.
+    """
+    manifest = config.checkpoint_dir / "run_manifest.json"
+    if not manifest.is_file():
+        return None
+    run = store.read_json(manifest)
+    root = Path(config.data.base_config.local_root or "")
+    recorded = run.get("dataset")
+    if recorded is not None:
+        dataset = store.dataset_identity(root, recorded["revision"], len(recorded["episodes"]))
+        store.require(dataset == recorded, "the base dataset is not the one this run was frozen on")
+    else:
+        count = store.read_json(store.file_at(root, "meta/info.json"))["total_episodes"]
+        dataset = store.dataset_identity(root, run["dataset_revision"], count)
+        store.require(
+            dataset["lock_sha256"] == run["dataset_lock_sha256"],
+            "the base dataset is not the one this run was frozen on",
+        )
+    if run.get("dagger") is not None:
+        store.require(
+            config.dagger is not None, "this run was frozen on a DAgger dataset; name it (BIYI_DAGGER_LOCAL_ROOT)"
+        )
+        store.require(
+            store.dagger_identity(config.dagger.local_root, config.dagger.repo_id, config.dagger.repeat)
+            == run["dagger"],
+            "the DAgger snapshot is not the one this run was frozen on",
+        )
+    else:
+        store.require(
+            config.dagger is None,
+            "this run was not frozen on DAgger data; unset BIYI_DAGGER_LOCAL_ROOT or start another run",
+        )
+    data = config.data.create(config.assets_dirs, config.model)
+    stats = config.assets_dirs / data.asset_id / "norm_stats.json"
+    store.require(
+        store.digest(stats) == run["norm_stats_sha256"],
+        "the normalization stats are not the ones this run was frozen on",
+    )
+    return run
+
+
 def smoke_signature(batch, count, *, environment=None):
+    """What a memory-smoke record is evidence for: the source, the batch, the GPUs, the base dataset as it is
+    on disk -- every file of it checked against the lock it was frozen with, so that a changed action, a
+    replaced video or a file added since is not covered by the record -- and the stats the trainer reads."""
     env = os.environ if environment is None else environment
     data = Path(env["BIYI_DATASET_LOCAL_ROOT"])
     stats = Path(env["BIYI_ASSETS_BASE_DIR"]) / "pi05_biyi_stage1/biyi_stage1/norm_stats.json"
@@ -258,10 +311,10 @@ def smoke_signature(batch, count, *, environment=None):
         "source_commit": store.git("rev-parse", "HEAD"),
         "batch_size": batch,
         "num_gpus": count,
-        "dataset_repo": env["BIYI_DATASET_REPO_ID"],
-        "dataset_revision": env.get("BIYI_DATASET_REVISION"),
+        "dataset": store.dataset_identity(
+            data, env.get("BIYI_DATASET_REVISION", ""), store.read_json(data / "meta/info.json")["total_episodes"]
+        ),
         "train_episodes": env.get("BIYI_TRAIN_EPISODES", ""),
-        "metadata": store.inventory(data / "meta", ["info.json", "episodes.jsonl", "tasks.jsonl"]),
         "norm_stats_sha256": store.digest(stats),
     }
     # A mixed run's memory depends on its DAgger data too; its smoke evidence is bound to it.
@@ -280,6 +333,15 @@ def record_memory_smoke(config, device, step):
     rank = int(os.environ.get("RANK", "0"))
     props = torch.cuda.get_device_properties(device)
     store.require(step >= 2 and not config.wandb_enabled, "Memory smoke must complete at least two W&B-disabled steps")
+    # The signature names the dataset and the stats by the environment. They must be the ones this trainer
+    # reads, or the record would be evidence for another run's data.
+    root = Path(config.data.base_config.local_root or "").resolve()
+    stats = Path(config.assets_base_dir or "").resolve() / config.name
+    store.require(
+        root == Path(os.environ["BIYI_DATASET_LOCAL_ROOT"]).resolve()
+        and stats == Path(os.environ["BIYI_ASSETS_BASE_DIR"]).resolve() / config.name,
+        "Memory smoke: the dataset or the assets this trainer reads differ from the ones the environment names",
+    )
     record = {
         "signature": smoke_signature(config.batch_size, count),
         "completed_steps": step,
@@ -345,6 +407,10 @@ def generic_run_manifest(run_dir, command, *, resume=False):
     marker = assets.validate(stats, expected_policy=os.environ.get("BIYI_NORM_CALIBRATION"))
     if marker:
         record[assets.MARKER] = marker
+    # A run mixed with a DAgger dataset is bound to that snapshot as it is bound to the base dataset.
+    dagger = dagger_identity(os.environ)
+    if dagger:
+        record["dagger"] = dagger
     if resume:
         store.require(
             store.read_json(store.file_at(run_dir, "run_manifest.json")) == record, "Resume provenance changed"

@@ -39,7 +39,7 @@ def open_real_robot(args, *, dependencies=None):
         from sg100_teleop.control.station_authority import require_motion
 
         require_motion("inference")
-        dependencies = legacy._load_runtime_dependencies()  # noqa: SLF001
+        dependencies = legacy._load_runtime_dependencies(args.avp_root)  # noqa: SLF001
     with ExitStack() as stack:
         camera_class = dependencies["RealSenseCamera"]
         head = camera_class(

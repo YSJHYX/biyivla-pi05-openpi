@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import signal
+import threading
 import time
 from types import SimpleNamespace
 
@@ -44,6 +45,9 @@ def fake_hardware(events, *, modes=(7,) * 11, raw=None, hand_error=False):
         def read_feedback(self):
             events.append("sample_hand")
             return hand_feedback
+
+        def stop(self):
+            events.append("hand_passive_stop")
 
     class Hand:
         enabled = True
@@ -97,17 +101,21 @@ def test_d_disarm_then_durable_json_then_ctrl_c_uses_boundary_feedback(tmp_path)
     hardware = fake_hardware(events)
     saved = run_stop(tmp_path, events, hardware)
     record = saved["record"]
+    # Both devices are refused in memory before any stop call; then each stop runs on its own
+    # thread, the hand first by a short grace, so a blocked one never holds the other.
     assert events == [
         "sample_arm",
         "sample_hand",
-        "hand_disable",
         "arm_disable",
+        "hand_disable",
+        "hand_passive_stop",
         "arm_slow_stop",
         "disarmed",
         "saved",
         "ctrl_c_announced",
         "SIGINT",
     ]
+    assert record["devices_stopped"] == {"hand": "ok", "arm": "ok", "errors": []}
     np.testing.assert_allclose(record["arm_joint_angles_rad"], hardware[3])
     np.testing.assert_allclose(record["hand_joint_angles_rad"], hardware[4])
     assert record["state17_rad"] == record["arm_joint_angles_rad"] + record["hand_joint_angles_rad"]
@@ -135,8 +143,10 @@ def test_invalid_hand_feedback_is_explicit_and_never_replaced_by_command(tmp_pat
 def test_hand_disarm_error_does_not_skip_arm_disarm_snapshot_or_ctrl_c(tmp_path):
     events = []
     saved = run_stop(tmp_path, events, fake_hardware(events, hand_error=True))
-    assert events.index("hand_disable") < events.index("arm_disable") < events.index("arm_slow_stop")
+    assert events.index("arm_disable") < events.index("hand_disable") < events.index("arm_slow_stop")
     assert "passive SDK failure" in saved["errors"][0]
+    assert saved["record"]["devices_stopped"]["hand"] == "failed"
+    assert saved["record"]["devices_stopped"]["arm"] == "ok"
     assert not saved["snapshot_complete"]
     assert events[-1] == "SIGINT"
 
@@ -189,8 +199,9 @@ def test_real_runner_handles_emergency_during_initialization(tmp_path, monkeypat
     from scripts.biyi_real import run_pi05_real
 
     previous = signal.getsignal(signal.SIGUSR1)
+    previous_termination = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGHUP)}
 
-    def interrupt_dependency_loading():
+    def interrupt_dependency_loading(avp_root):
         signal.raise_signal(signal.SIGUSR1)
         raise AssertionError("initialization must not resume")
 
@@ -216,3 +227,107 @@ def test_real_runner_handles_emergency_during_initialization(tmp_path, monkeypat
     assert not record["snapshot_complete"]  # No hardware connected yet; never invent 17 measured angles.
     assert record["state17_rad"] == [None] * 17
     assert signal.getsignal(signal.SIGUSR1) == previous
+    # A termination signal ends the run the same way; the handlers are gone when the run is over.
+    assert {number: signal.getsignal(number) for number in previous_termination} == previous_termination
+
+
+def blocking_hardware(events, *, block):
+    """One device's stop call never returns; the other's is recorded."""
+    hardware = list(fake_hardware(events))
+    never = threading.Event()
+
+    if block == "hand":
+        hardware[1].set_enabled = lambda enabled: events.append("hand_disable")
+        hardware[2].stop = lambda: (events.append("hand_stop_entered"), never.wait())
+    else:
+        hardware[0].stop_smooth = lambda: (events.append("arm_stop_entered"), never.wait())
+    return hardware
+
+
+@pytest.mark.parametrize("block", ["hand", "arm"])
+def test_a_stop_that_never_returns_is_unconfirmed_and_the_other_device_is_stopped(tmp_path, monkeypatch, block):
+    # The production bound is seconds; the check only needs the mechanism.
+    monkeypatch.setattr(emergency_stop, "HAND_STOP_GRACE_S", 0.05)
+    monkeypatch.setattr(emergency_stop, "DEVICE_STOP_TIMEOUT_S", 0.2)
+    events = []
+    saved = run_stop(tmp_path, events, blocking_hardware(events, block=block))
+    report = saved["record"]["devices_stopped"]
+    assert "arm_disable" in events
+    assert "disarmed" in events
+    assert events[-1] == "SIGINT"
+    if block == "hand":
+        assert report["hand"] == emergency_stop.UNCONFIRMED
+        assert report["arm"] == "ok"
+        assert "arm_slow_stop" in events
+        assert "hand_stop_entered" in events
+        assert any("whether it stopped is unknown" in error for error in report["errors"])
+    else:
+        assert report["arm"] == emergency_stop.UNCONFIRMED
+        assert report["hand"] == "ok"
+        assert {"hand_disable", "hand_passive_stop", "arm_stop_entered"} <= set(events)
+        assert any("whether it stopped is unknown" in error for error in report["errors"])
+    # A stop that did not return is never reported as a clean stop, and the snapshot says so.
+    assert not saved["record"]["snapshot_complete"]
+    assert saved["record"]["devices_stopped"] is report
+
+
+def test_feedback_that_does_not_return_in_time_is_recorded_as_missing_not_waited_for(tmp_path, monkeypatch):
+    monkeypatch.setattr(emergency_stop, "SNAPSHOT_MAX_WAIT_S", 0.05)
+    events = []
+    hardware = list(fake_hardware(events))
+    never = threading.Event()
+
+    class Arm:
+        # Its feedback read never returns: an SDK that stopped answering.
+        enabled = True
+
+        def joint_state(self):
+            events.append("sample_arm")
+            never.wait()
+
+        def set_enabled(self, enabled):
+            events.append("arm_disable")
+
+        def stop_smooth(self):
+            events.append("arm_slow_stop")
+            return 0
+
+    hardware[0] = Arm()
+    saved = run_stop(tmp_path, events, hardware)
+    assert "arm_slow_stop" in events
+    assert events[-1] == "SIGINT"
+    assert saved["record"]["arm_joint_angles_rad"] == [None] * 6
+    assert any("did not return within" in error for error in saved["record"]["errors"])
+    assert not saved["record"]["snapshot_complete"]
+
+
+def test_a_repeated_button_press_during_the_stop_finds_the_signal_ignored(tmp_path, monkeypatch):
+    events, handlers, seen = [], {}, {}
+
+    class SignalLog:
+        SIGUSR1, SIGINT, SIG_IGN = 10, 2, 1
+
+        @staticmethod
+        def signal(number, handler):
+            handlers[number], previous = handler, handlers.get(number)
+            return previous
+
+        @staticmethod
+        def raise_signal(number):
+            events.append("SIGINT")
+
+    handlers[10] = "the button handler"
+    monkeypatch.setattr(emergency_stop, "signal", SignalLog)
+    hardware = list(fake_hardware(events))
+    disable = hardware[1].set_enabled
+
+    def disable_and_look(enabled):
+        seen["while_stopping"] = handlers[10]  # what a second press would run, while the hand stops
+        return disable(enabled)
+
+    hardware[1].set_enabled = disable_and_look
+    saved = run_stop(tmp_path, events, hardware)
+    assert seen == {"while_stopping": SignalLog.SIG_IGN}
+    assert handlers[10] == "the button handler"  # back once the stop and the save are over
+    assert events[-1] == "SIGINT"
+    assert saved["record"]["devices_stopped"]["hand"] == "ok"
