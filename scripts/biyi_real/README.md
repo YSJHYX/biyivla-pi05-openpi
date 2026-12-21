@@ -3,7 +3,7 @@
 **腕部相机方向（2026-12-17，用户在实机确认后决定）**：HF 数据集里的腕部图像是相机帧在导出时转了 180° 的结果，所以推理时给策略看的腕部帧也转 180°——推理中腕部相机视角方向与 HF 仓库内腕部相机数据方向相同。这是 `run_pi05_real.py` 的默认行为（`WRIST_INPUT_ROTATION_DEG = 180`），只作用于发给策略的帧；`--wrist-input-rotation-deg 0` 让策略看相机原样的帧。归档目录不受影响。
 
 **G7 手部接管（`--g7-dagger`）的起始模式（2026-12-17，推送前最后一轮）**：接管以操作者配置的抓握形态起始，没有默认值。给 `--dagger-mode {1,2,3,5,6}`（AVP 的抓握形态：1 自由 FREE、2 全握 HAND、3 三指 CLAW、5 捏取 PINCH——电机任务、6 双指 TWO_FINGER；SG100 的 MODE7 是电机控制模式，不是其中之一），或由控制台以 `--policy-grasp-mode` 声明并经策略服务转发。两处都没有时，客户端在连接任何相机或设备之前、任务准备阶段问一次（有终端）或带这条提示拒绝启动（没有终端）；控制台则在页面的“G7 接管起始模式”里选择。控制回路里没有任何等待人的地方。没有可信的模式读数时接管照常进行，并记为不可信（`operator_declaration`）。
-**结束**：回初始位后按 2（全握）。有实测手部姿态时由它确认；本部署没有可用的姿态测量时（生产现状，`F_FB_PENDING`）以“会话确认 + backend 对本次请求的回执”结束，如实记为未经实测确认；有测量而读数缺失、过期或无效是反馈故障，拒绝结束。按回执结束的接管在本地保存为 RAW episode，但在有经过验收的姿态来源之前不进入正式训练数据（导出以 `FINISH_NOT_CONFIRMED_BY_MEASUREMENT` 排除）。详见 `scripts/biyi_web/G7_OFFLINE.md`。以上只在假设备与替身数据上验证，未上真机。
+**结束**：回初始位后按 2（全握）。有实测手部姿态时由它确认；本部署没有可用的姿态测量时（生产现状，`F_FB_PENDING`）以“会话确认 + backend 对本次请求的回执”结束，如实记为未经实测确认；有测量而读数缺失、过期或无效是反馈故障，拒绝结束。按回执结束的接管在本地保存为 RAW episode，但在有经过验收的姿态来源之前不进入正式训练数据（导出以 `FINISH_NOT_CONFIRMED_BY_MEASUREMENT` 排除）。完整启动命令见下文“G7 手部接管”一节；控制台一侧见 `scripts/biyi_web/G7_OFFLINE.md`。以上只在假设备与替身数据上验证，未上真机。
 
 `run_pi05_real.py` 把 BIYIVLA 推理服务返回的 `actions[50,17]` 接到
 AVP-SG100 已有的真机控制入口：
@@ -103,6 +103,51 @@ python -m scripts.biyi.infer_pi05_rtc \
 
 标准和 RTC 客户端均不以跨 chunk 的模型目标差值拒绝 SG100 命令；新绝对目标
 继续通过原有 `4 rad/s` 速度斜坡接近，不会触发 `PER_CYCLE_DELTA_EXCEEDED`。
+
+## G7 手部接管（`--g7-dagger`）
+
+标准或 RTC 推理的 Terminal 2 命令，在原有参数后面加这一组（替换手套串口、闭合量
+标定证据记录和两个路径）：
+
+```bash
+cd /home/khan/biyivla-pi05-openpi
+/home/khan/miniconda3/envs/avp_sg100/bin/python -m \
+  scripts.biyi_real.run_pi05_real \
+  --server-host 127.0.0.1 \
+  --server-port 8000 \
+  --arm-ip 192.168.1.18 \
+  --hand-port /dev/ttyUSB0 \
+  --head-serial 333422300281 \
+  --wrist-serial <D405_SERIAL> \
+  --prompt "<训练数据中对应的任务指令>" \
+  --g7-dagger \
+  --glove-port <G7_SERIAL_PORT> \
+  --closure-evidence <闭合量标定证据记录.json> \
+  --dagger-mode 5 \
+  --dagger-socket <私有目录>/runner.sock \
+  --dagger-raw <接管录制目录>
+```
+
+`--g7-dagger` 让这个客户端打开 G7 手套，并经 `--dagger-socket` 上的私有 Unix 套接字
+接受控制台的接管；不给它时上面这些接管参数一律报错。必需的是：`--glove-port`
+（与 `--hand-port` 不是同一个口）、`--closure-evidence`、`--dagger-socket`、
+`--dagger-raw`，以及起始抓握模式 `--dagger-mode {1,2,3,5,6}`（5 是电机任务的捏取；
+既没有它、策略服务也没有转发控制台的模式时，有终端的启动在连接设备前问一次，
+没有终端的启动直接拒绝）。套接字所在的目录要先建好：属主是当前用户、权限 0700；
+套接字文件本身不能已存在。接管的 episode 录在 `--dagger-raw` 之下。
+
+闭合量默认取校准后的食指弯曲（`index_flexion`）。要用拇指尖–食指尖距离时显式写
+`--closure-source aperture`，并同时给出 `--aperture-neutral-mm <张开>` 与
+`--aperture-active-mm <捏紧>`；这两个参数在默认来源下是错误。`--closure-evidence` 是
+`make_closure_evidence.py` 写的记录（`g7-closure-evidence-v1`），由这只手的真实捏合
+录制的回放报告生成，运行时逐份重新核对，合成自检报告不算证据；该工具不在本仓和
+AVP 仓里。手套 SDK 目录默认取 `$G7_SDK_DIR` 或 `~/G7_sdk_1.2.8.7_linux_x86_64`，可用
+`--glove-sdk-dir` 指定。`--g7-dagger` 下手部保持强制关闭。
+
+实际使用时不手动拼这条命令：控制台以 `--dagger-live` 启动后，每次启动真机客户端都会
+新建私有目录、传入自己的套接字并拉起本客户端，接管也从控制台发出（控制台的命令见
+`scripts/biyi_web/G7_OFFLINE.md` 的“实物接管路径”）。这条路径只在假设备上验证过，
+未上真机。
 
 ## 手部保持（thumb_j2 / index_j2）
 
