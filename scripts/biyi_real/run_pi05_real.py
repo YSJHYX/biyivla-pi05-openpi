@@ -66,6 +66,16 @@ DAGGER_ONLY_ARGUMENTS = (
 )
 
 
+# 推理中腕部相机视角方向与 HF 仓库内腕部相机数据方向相同。The wrist images in the HF dataset are the
+# camera's frames turned 180 degrees when they were exported (the camera's fixed mounting
+# correction, the exporter's camera transform), so at inference the live wrist frame is turned the
+# same 180 degrees before the policy sees it. The user confirmed the difference on the real robot and
+# decided this on 2026-12-17. It is the policy's input only: the RAW archive and every export keep the
+# camera's own frame and apply the export's turn as before. --wrist-input-rotation-deg 0 shows the
+# policy the frame as the camera gives it.
+WRIST_INPUT_ROTATION_DEG = 180
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -104,6 +114,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=8,
         help="Execute this many rows from each installed chunk before starting the next async request",
+    )
+    parser.add_argument(
+        "--wrist-input-rotation-deg",
+        type=int,
+        choices=(0, 90, 180, 270),
+        default=WRIST_INPUT_ROTATION_DEG,
+        help=(
+            "Turn the wrist camera's frame clockwise by this many degrees before it is shown to the "
+            f"policy. The default, {WRIST_INPUT_ROTATION_DEG}, is the way round the HF dataset's wrist "
+            "images were exported; 0 is the frame as the camera gives it"
+        ),
     )
     parser.add_argument(
         "--hand-hold",
@@ -497,6 +518,7 @@ def _make_observation(
     hand_state_source: str = "checkpoint_command_proxy",
     include_offline_frames: bool = False,
     hand_state_stamp: int | None = None,
+    wrist_rotation_deg: int = WRIST_INPUT_ROTATION_DEG,
 ) -> tuple[dict[str, Any], str]:
     now_ns = time.monotonic_ns()
     arm_feedback = arm_backend.joint_state()
@@ -529,15 +551,18 @@ def _make_observation(
         raise RuntimeError("D455/D405 RGB frames are not available at the observation timestamp")
 
     state = np.concatenate([arm_q, hand_q]).astype(np.float32, copy=False)
+    # 推理中腕部相机视角方向与 HF 仓库内腕部相机数据方向相同：the HF dataset's wrist images are the
+    # camera's frames turned 180 degrees at export (its fixed mounting correction), so the policy is
+    # shown the live wrist frame turned the same way (WRIST_INPUT_ROTATION_DEG). Only what the policy
+    # is shown: the camera's own frame, kept below for the recorder, is what the archive gets.
+    wrist_image = _turned(wrist.color_rgb, wrist_rotation_deg)
     observation = {
         "state": state,
         "images": {
             # Client-side resize is the same helper used by official OpenPI
             # examples and avoids sending two full 640x480 frames.
             "head": image_tools.resize_with_pad(head.color_rgb, 224, 224) if resize_images else head.color_rgb.copy(),
-            "wrist": image_tools.resize_with_pad(wrist.color_rgb, 224, 224)
-            if resize_images
-            else wrist.color_rgb.copy(),
+            "wrist": image_tools.resize_with_pad(wrist_image, 224, 224) if resize_images else wrist_image.copy(),
         },
         "prompt": prompt,
     }
@@ -584,6 +609,20 @@ def frame_serial(frame, position, serials):
     if serials is not None and position < len(serials) and serials[position] is not None:
         return str(serials[position])
     return None
+
+
+def _turned(image, degrees):
+    """``image`` turned clockwise by a multiple of 90 degrees; for 0 it is the image itself.
+
+    With ``WRIST_INPUT_ROTATION_DEG`` (180) the result is the way round the HF dataset's wrist images
+    were exported: 推理中腕部相机视角方向与 HF 仓库内腕部相机数据方向相同。
+    """
+    degrees = int(degrees)
+    if degrees % 360 == 0:
+        return image
+    if degrees % 90:
+        raise ValueError(f"wrist rotation must be a multiple of 90 degrees, not {degrees}")
+    return np.rot90(image, k=-(degrees // 90) % 4).copy()
 
 
 def policy_request_info(result, frames, *, rtc=None, observation_ns=None, serials=None) -> dict:
@@ -678,6 +717,7 @@ def _execute_control_loop(
     hand_state_source: str = "checkpoint_command_proxy",
     hold: hand_hold.HandHold | None = None,
     offline_dagger: Any = None,
+    wrist_rotation_deg: int = WRIST_INPUT_ROTATION_DEG,
 ) -> None:
     period_ns = round(1e9 / CONTROL_HZ)
     period_s = 1.0 / CONTROL_HZ
@@ -744,6 +784,7 @@ def _execute_control_loop(
                 hand_driver=hand_driver,
                 hand_state_source=hand_state_source,
                 include_offline_frames=keep,
+                wrist_rotation_deg=wrist_rotation_deg,
             )
             inflight_frames, inflight_serials, inflight_observed_ns = (), None, None
             if keep:
@@ -1210,6 +1251,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             hand_driver=hand_driver,
             hand_state_source=hand_state_source,
             include_offline_frames=args.g7_dagger,
+            wrist_rotation_deg=args.wrist_input_rotation_deg,
         )
         initial_frames = initial_observation.pop("_offline_camera_frames", ())
         initial_serials = initial_observation.pop("_offline_camera_serials", None)
@@ -1254,9 +1296,20 @@ def main(argv: Sequence[str] | None = None) -> None:
         arm_backend.set_enabled(True)
         print(f"[REAL] ARMED; {metadata.get('model_family', 'pi05')} now owns RM65 + SG100 command authority")
 
+        way = (
+            "as the HF dataset's wrist images"
+            if args.wrist_input_rotation_deg == WRIST_INPUT_ROTATION_DEG
+            else "NOT the HF dataset's way round: --wrist-input-rotation-deg"
+        )
+        print(
+            f"[POLICY] wrist input for the policy: turned {args.wrist_input_rotation_deg} degrees ({way}); "
+            "archives and exports are not affected",
+            flush=True,
+        )
         _run_control_loop(
             args=args,
             worker=worker,
+            wrist_rotation_deg=args.wrist_input_rotation_deg,
             rtc_enabled=rtc_enabled,
             chunk_buffer=chunk_buffer,
             latency=latency,
