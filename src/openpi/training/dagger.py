@@ -78,11 +78,17 @@ _COMPLAINTS = (
     (("export_batch_sha256",), "DAgger provenance must name the batch every episode was exported in"),
     (
         ("finish_basis",),
-        "DAgger provenance must say every episode ended with its Mode 2 confirmed by a measured posture",
+        "DAgger provenance must say how every episode's takeover ended: with its Mode 2 confirmed by a measured "
+        "posture, or on an acknowledgement that the operator who watched it confirmed by hand",
     ),
     (
         ("finish_physical_confirmation",),
-        "DAgger provenance must say that a measured posture confirmed every episode's Mode 2",
+        "DAgger provenance must say of the measurement whether it confirmed the hand at Mode 2",
+    ),
+    (
+        ("finish_confirmed_by",),
+        "DAgger provenance must say who confirmed the end of a takeover that no measurement confirmed: the "
+        "operator who watched it",
     ),
     (("synthetic_stand_in",), "a test stand-in is never a real-robot DAgger dataset"),
     (("camera_transforms",), "DAgger provenance must state one camera transform, the one the exporter applies"),
@@ -122,9 +128,12 @@ def check_provenance(root, episodes, base_root=None):
     recorded on hardware from the glove, inside the pi0.5 loop, cleaned from a RAW episode of a captured
     kind by the digest of its content, its rows a range as long as the episode it became, with no two
     episodes covering the same rows of one RAW episode, its run named by its source and by how the
-    takeover ended, which was with its Mode 2 confirmed by a measured hand posture (``finish_basis``: a
-    takeover that ended on the session's confirmation and an acknowledgement alone, for want of
-    measurement, is kept in the RAW and refused here), and no test stand-in.
+    takeover ended: with its Mode 2 confirmed by a measured hand posture (``finish_basis``), or -- where
+    the deployment measured nothing -- on the session's confirmation and the backend's acknowledgement,
+    and then only because the operator who watched it confirmed the end by hand
+    (``finish_confirmed_by``; the contract's version 5, the user's decision of 2026-12-21). A takeover
+    that ended on an acknowledgement and that nobody confirmed is kept in the RAW and refused here. And
+    no test stand-in.
     All of it comes from one capture, with one camera transform, the one the exporter applies. Paired with a
     base dataset, every item must hold on the takeover dataset's side; the base dataset is normal data and
     is exempt (``BASE_EXEMPTION``).

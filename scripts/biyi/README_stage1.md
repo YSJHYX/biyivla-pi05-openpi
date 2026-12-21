@@ -281,11 +281,13 @@ episode that it is a glove takeover recorded on hardware inside the pi0.5 loop,
 which RAW episode it was cleaned from, that no two episodes cover the same
 rows of one, and how the takeover ended: with its Mode 2 confirmed by a
 measured hand posture (`finish_basis: measured_posture`, and the measurement
-said to have confirmed it). A takeover that ended on the session's
-confirmation and the backend's acknowledgement alone -- complete where its
-deployment measured no posture, as production's do today -- is kept in the
-RAW and is refused here; it is left out of the export by name
-(`FINISH_NOT_CONFIRMED_BY_MEASUREMENT`).
+said to have confirmed it), or -- complete where its deployment measured no
+posture, as production's do today -- on the session's confirmation and the
+backend's acknowledgement, which the operator who watched it confirmed by
+hand (`finish_confirmed_by: operator`; the source contract's version 5, the
+user's decision of 2026-12-21). A takeover that ended on an acknowledgement
+and that nobody confirmed is kept in the RAW and is refused here; the export
+leaves it out by name (`FINISH_NOT_CONFIRMED_BY_MEASUREMENT`).
 
 The takeover dataset and the base dataset must be a pair, item by item, each
 read from what the two datasets record of themselves and printed by the
