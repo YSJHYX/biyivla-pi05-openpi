@@ -52,10 +52,10 @@
           <section class="panel">
             <div class="panel-heading"><div><h2>本次评估结果</h2><p>完成六项选择后即可保存。</p></div></div>
             <div class="evaluation-score" aria-live="polite" aria-atomic="true">
-              <span class="metric-label">步骤成功率</span><strong id="evaluation-rate">—</strong>
+              <span class="metric-label">加权步骤成功率</span><strong id="evaluation-rate">—</strong>
               <span id="evaluation-count" class="subtle">等待完成全部选择</span>
-              <progress id="evaluation-bar" max="6" value="0" aria-label="成功步骤数"></progress>
-              <p class="help">计算方式：成功步骤数 ÷ 6 × 100%。</p>
+              <progress id="evaluation-bar" max="100" value="0" aria-label="加权步骤成功率"></progress>
+              <p class="help">成功率为所有选“是”的步骤权重之和。</p>
               <div class="evaluation-task"><span>整次任务</span><strong id="evaluation-task">待评估</strong></div>
               <p class="help">六项全部为“是”时，整次任务记为成功。</p>
             </div>

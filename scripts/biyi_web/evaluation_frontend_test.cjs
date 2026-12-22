@@ -10,6 +10,7 @@ const source = fs.readFileSync(path.join(__dirname, "static/evaluation.js"), "ut
 const withoutStartup = source.replace(/\ninitEvaluation\(\);\s*$/, "\n");
 assert.notEqual(withoutStartup, source);
 const stepIds = ["grasp_pose", "above_motor", "grasp_motor", "above_fixture", "place_motor", "return_home"];
+const weights = [10, 10, 25, 20, 25, 10];
 
 async function page() {
   const created = [];
@@ -41,7 +42,7 @@ async function page() {
     },
     async fetch(url, options = {}) {
       if (url === "/api/evaluations/config") return { ok: true, json: async () => ({
-        steps: stepIds.map((id) => ({ id, label: id })), directory: "/tmp/evaluations",
+        steps: stepIds.map((id, index) => ({ id, label: id, weight_percent: weights[index] })), directory: "/tmp/evaluations",
         context: { model_family: "g05", checkpoint: "run/1203", mode: "rtc" },
       }) };
       if (url === "/api/state") return { ok: true, json: async () => ({ control_token: "test-token" }) };
@@ -49,7 +50,7 @@ async function page() {
       requests.push(options);
       if (failSave) return { ok: false, json: async () => ({ error: "磁盘空间不足" }) };
       return { ok: true, json: async () => ({ path: "/tmp/evaluations/saved.json",
-        download_url: "/api/evaluations/saved.json", record: { success_rate_percent: 66.67, success_count: 4 } }) };
+        download_url: "/api/evaluations/saved.json", record: { success_rate_percent: 65, success_count: 4 } }) };
     },
   });
   vm.runInContext(withoutStartup, context);
@@ -85,10 +86,11 @@ test("evaluation requires six explicit answers and prefills the loaded model", a
   assert.equal(ui.requests.length, 0);
 });
 
-test("four successful steps display 66.67% and save the exact choices with download", async () => {
+test("the first four successes display 65% and save the exact choices with download", async () => {
   const ui = await page();
   for (let i = 0; i < 6; i++) ui.choose(i, i < 4);
-  assert.equal(ui.get("rate").textContent, "66.67%");
+  assert.equal(ui.get("rate").textContent, "65.00%");
+  assert.equal(ui.get("bar").value, 65);
   assert.equal(ui.get("task").textContent, "未成功");
   assert.equal(ui.get("save").disabled, false);
   const saving = ui.save();
@@ -100,12 +102,22 @@ test("four successful steps display 66.67% and save the exact choices with downl
   assert.equal(request.headers["X-Control-Token"], "test-token");
   assert.deepEqual(JSON.parse(request.body).results, Object.fromEntries(stepIds.map((id, i) => [id, i < 4])));
   assert.equal(ui.get("saved").hidden, false);
+  assert.match(ui.get("saved-summary").textContent, /65\.00%/);
   assert.equal(ui.get("download").href, "/api/evaluations/saved.json");
   assert.equal(ui.get("save").disabled, true);
   await ui.save();
   assert.equal(ui.requests.length, 1);
   ui.change("notes", "新备注");
   assert.equal(ui.get("save").disabled, false);
+});
+
+test("two successes score differently depending on their weights", async () => {
+  const ui = await page();
+  for (let i = 0; i < 6; i++) ui.choose(i, i < 2);
+  assert.equal(ui.get("rate").textContent, "20.00%");
+  for (let i = 0; i < 6; i++) ui.choose(i, i === 2 || i === 4);
+  assert.equal(ui.get("rate").textContent, "50.00%");
+  assert.equal(ui.get("bar").value, 50);
 });
 
 test("all failed steps remain a valid evaluation with a zero success rate", async () => {
@@ -129,7 +141,7 @@ test("write failure keeps all answers and allows a retry", async () => {
   assert.equal(ui.get("saved").hidden, true);
   assert.equal(ui.get("save").disabled, false);
   assert.ok(ui.radios().every((input) => !input.disabled));
-  assert.equal(ui.get("rate").textContent, "66.67%");
+  assert.equal(ui.get("rate").textContent, "65.00%");
   ui.failSave(false);
   await ui.save();
   assert.equal(ui.get("error").hidden, true);

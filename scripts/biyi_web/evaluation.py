@@ -8,14 +8,15 @@ from pathlib import Path
 import re
 import secrets
 
-STEPS = (
-    ("grasp_pose", "机械手是否切换为抓取形态"),
-    ("above_motor", "机械手是否到达电机正上方"),
-    ("grasp_motor", "机械手是否成功抓取电机"),
-    ("above_fixture", "机械手是否把电机抓到治具上方"),
-    ("place_motor", "机械手是否成功把电机放入治具"),
-    ("return_home", "机械臂和机械手是否归位并恢复为初始姿态"),
+STEP_CONFIG = (
+    {"id": "grasp_pose", "label": "机械手是否切换为抓取形态", "weight_percent": 10},
+    {"id": "above_motor", "label": "机械手是否到达电机正上方", "weight_percent": 10},
+    {"id": "grasp_motor", "label": "机械手是否成功抓取电机", "weight_percent": 25},
+    {"id": "above_fixture", "label": "机械手是否把电机抓到治具上方", "weight_percent": 20},
+    {"id": "place_motor", "label": "机械手是否成功把电机放入治具", "weight_percent": 25},
+    {"id": "return_home", "label": "机械臂和机械手是否归位并恢复为初始姿态", "weight_percent": 10},
 )
+STEPS = tuple((step["id"], step["label"]) for step in STEP_CONFIG)
 
 
 def text_field(payload: dict, key: str, limit: int) -> str:
@@ -40,8 +41,9 @@ def save_evaluation(root: Path, payload: dict) -> dict:
     now = datetime.now(timezone.utc)  # noqa: UP017 - Also used in the Python 3.10 robot environment.
     filename = f"evaluation_{now.strftime('%Y%m%dT%H%M%S%fZ')}_{secrets.token_hex(8)}.json"
     success_count = sum(results.values())
+    success_percent = sum(step["weight_percent"] for step in STEP_CONFIG if results[step["id"]])
     record = {
-        "schema_version": 1,
+        "schema_version": 2,
         "id": filename.removesuffix(".json"),
         "evaluated_at": now.isoformat(),
         "evaluation_type": "manual",
@@ -49,12 +51,12 @@ def save_evaluation(root: Path, payload: dict) -> dict:
         "checkpoint": text_field(payload, "checkpoint", 2000) or None,
         "mode": mode or None,
         "notes": text_field(payload, "notes", 4000),
-        "steps": [{"id": key, "label": label, "success": results[key]} for key, label in STEPS],
+        "steps": [{**step, "success": results[step["id"]]} for step in STEP_CONFIG],
         "success_count": success_count,
         "total_steps": len(STEPS),
-        "success_rate": success_count / len(STEPS),
-        "success_rate_percent": round(success_count / len(STEPS) * 100, 2),
-        "success_rate_definition": "成功步骤数 / 全部六个步骤数",
+        "success_rate": success_percent / 100,
+        "success_rate_percent": success_percent,
+        "success_rate_definition": "所有成功步骤的权重之和（总权重 100%）",
         "task_success": success_count == len(STEPS),
     }
     content = json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2) + "\n"

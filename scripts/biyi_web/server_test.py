@@ -226,13 +226,21 @@ def test_http_static_routes_and_control_origin(http_app):
         assert response.status == 202
 
 
-@pytest.mark.parametrize("success_count", [0, 4, 6])
-def test_evaluation_saves_calculated_results_and_downloads_without_hardware(http_app, success_count):
+@pytest.mark.parametrize(("success_count", "expected_percent"), [(0, 0), (4, 65), (6, 100)])
+def test_evaluation_saves_calculated_results_and_downloads_without_hardware(http_app, success_count, expected_percent):
     app, base = http_app
     with urlopen(f"{base}/api/evaluations/config") as response:
         config = json.load(response)
     assert config["directory"] == str(app.settings.evaluation_dir)
     assert [step["label"] for step in config["steps"]] == [label for _, label in EVALUATION_STEPS]
+    assert {step["id"]: step["weight_percent"] for step in config["steps"]} == {
+        "grasp_pose": 10,
+        "above_motor": 10,
+        "grasp_motor": 25,
+        "above_fixture": 20,
+        "place_motor": 25,
+        "return_home": 10,
+    }
     payload = {
         "results": {key: index < success_count for index, (key, _) in enumerate(EVALUATION_STEPS)},
         "model_family": "g05",
@@ -251,16 +259,16 @@ def test_evaluation_saves_calculated_results_and_downloads_without_hardware(http
     record = saved["record"]
     assert record["success_count"] == success_count
     assert record["total_steps"] == 6
-    assert record["success_rate"] == success_count / 6
-    assert record["success_rate_percent"] == round(success_count / 6 * 100, 2)
+    assert record["schema_version"] == 2
+    assert record["success_rate"] == expected_percent / 100
+    assert record["success_rate_percent"] == expected_percent
     assert record["task_success"] == (success_count == 6)
     assert record["model_family"] == "g05"
     assert record["checkpoint"] == "run/9747"
     assert record["mode"] == "rtc"
     assert record["notes"] == "电机放置测试"
     assert record["steps"] == [
-        {"id": key, "label": label, "success": index < success_count}
-        for index, (key, label) in enumerate(EVALUATION_STEPS)
+        {**step, "success": index < success_count} for index, step in enumerate(config["steps"])
     ]
     path = Path(saved["path"])
     assert path.parent == app.settings.evaluation_dir

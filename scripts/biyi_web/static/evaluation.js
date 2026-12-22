@@ -33,10 +33,13 @@ function renderEvaluation() {
   const values = Object.values(payload.results);
   const complete = evaluationSteps.length === 6 && values.length === 6;
   const successes = values.filter(Boolean).length;
+  const successPercent = evaluationSteps.reduce(
+    (total, step) => total + (payload.results[step.id] ? step.weight_percent : 0), 0
+  );
   evaluationElement("evaluation-progress").textContent = `${values.length} / 6 已选`;
-  evaluationElement("evaluation-rate").textContent = complete ? `${(successes / 6 * 100).toFixed(2)}%` : "—";
+  evaluationElement("evaluation-rate").textContent = complete ? `${successPercent.toFixed(2)}%` : "—";
   evaluationElement("evaluation-count").textContent = complete ? `${successes} / 6 项成功` : "等待完成全部选择";
-  evaluationElement("evaluation-bar").value = successes;
+  evaluationElement("evaluation-bar").value = successPercent;
   evaluationElement("evaluation-task").textContent = complete ? (successes === 6 ? "成功" : "未成功") : "待评估";
   const unchanged = evaluationSavedPayload === JSON.stringify(payload);
   evaluationElement("evaluation-save").disabled = !complete || evaluationSaving || !evaluationToken || unchanged;
@@ -54,7 +57,7 @@ function createEvaluationStep(step, index) {
   const legend = document.createElement("legend");
   const number = document.createElement("span");
   number.textContent = String(index + 1).padStart(2, "0");
-  legend.append(number, document.createTextNode(step.label));
+  legend.append(number, document.createTextNode(`${step.label}（权重 ${step.weight_percent}%）`));
   fieldset.append(legend);
   const choices = document.createElement("div");
   choices.className = "evaluation-choices";
@@ -106,6 +109,9 @@ async function saveEvaluation(event) {
 async function initEvaluation() {
   try {
     const [config, state] = await Promise.all([evaluationApi("/api/evaluations/config"), evaluationApi("/api/state")]);
+    if (config.steps.reduce((total, step) => total + step.weight_percent, 0) !== 100) {
+      throw new Error("评估权重缺失或总和不为 100%");
+    }
     evaluationSteps = config.steps;
     evaluationToken = state.control_token;
     evaluationElement("evaluation-steps").replaceChildren(...evaluationSteps.map(createEvaluationStep));

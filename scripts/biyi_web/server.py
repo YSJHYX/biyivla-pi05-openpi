@@ -38,7 +38,7 @@ from scripts.biyi_real.run_pi05_real import CLOSURE_SOURCES
 from scripts.biyi_real.run_pi05_real import DAGGER_MODE_KEYS
 from scripts.biyi_web import model_catalog
 from scripts.biyi_web.camera import CameraHub
-from scripts.biyi_web.evaluation import STEPS as EVALUATION_STEPS
+from scripts.biyi_web.evaluation import STEP_CONFIG as EVALUATION_STEPS
 from scripts.biyi_web.evaluation import evaluation_file
 from scripts.biyi_web.evaluation import save_evaluation
 
@@ -1038,7 +1038,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 config = app.model.snapshot()["config"]
                 self._json(
                     {
-                        "steps": [{"id": key, "label": label} for key, label in EVALUATION_STEPS],
+                        "steps": EVALUATION_STEPS,
                         "directory": str(app.settings.evaluation_dir.resolve()),
                         "context": {key: config.get(key, "") for key in ("model_family", "checkpoint", "mode")},
                     }
