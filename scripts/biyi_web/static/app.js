@@ -240,7 +240,7 @@ function render() {
   $("dagger-start").disabled = !dgActive || !dg.can_start || pending.has("dagger-start");
   $("dagger-done").disabled = !dgActive || !daggerOwner || dg.phase !== "correcting";
   $("dagger-focus").disabled = !dgActive || !daggerOwner || !["armed", "correcting", "returning"].includes(dg.phase);
-  $("dagger-finish").disabled = !dgActive || !daggerOwner || !dg.can_finish;
+  $("dagger-finish").disabled = !dgActive || !daggerOwner || !dg.can_finish || pending.has("dagger-start");
   const number = (value, digits = 2) => (value == null || Number.isNaN(Number(value)) ? "—" : Number(value).toFixed(digits));
   // The takeover's starting mode, where it comes from and whether a trusted reading stands behind it.
   const grasp = dg?.grasp_mode;
@@ -249,9 +249,13 @@ function render() {
     : `接管起始模式：未配置，接管不会开始（${grasp.reason}）。`;
   $("dagger-status").textContent = dg?.available
     ? (dg.simulation === false
-      ? `实物 · ${dg.phase === "idle" && dg.refused ? `上次接管被拒：${dg.refused}。` : ""}手套闭合量 ${number(dg.glove?.closure)}（指尖 ${number(dg.glove?.aperture_mm, 1)} mm）· 手爪闭合量 ${number(dg.hand_closure)} · ${dg.phase} · 模式 ${dg.mode} · 录制 ${dg.rows} 帧。接管前让手套闭合量接近手爪闭合量；模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指。回初始位后按 2，确认生效再结束。${graspText}`
-      : `离线模拟 · ${dg.phase} · 实际模式 ${dg.mode} · 臂由策略控制 · 录制 ${dg.rows} 帧。模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指；4 为脚本源，G7 接管不适用。回初始位后按 2，确认生效再结束。`)
+      ? `实物 · ${dg.phase === "idle" && dg.refused ? `上次接管被拒：${dg.refused}。` : ""}手套闭合量 ${number(dg.glove?.closure)}（指尖 ${number(dg.glove?.aperture_mm, 1)} mm）· 手爪闭合量 ${number(dg.hand_closure)} · ${dg.phase} · 模式 ${dg.mode} · 录制 ${dg.rows} 帧。接管前让手套闭合量接近手爪闭合量；模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指。回初始位后按 2，满足条件自动结束，也可手动结束录制。${graspText}`
+      : `离线模拟 · ${dg.phase} · 实际模式 ${dg.mode} · 臂由策略控制 · 录制 ${dg.rows} 帧。模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指；4 为脚本源，G7 接管不适用。回初始位后按 2，满足条件自动结束，也可手动结束录制。`)
     : (dg?.error || "G7 手部接管未启用");
+  if (dg?.phase === "finished" && dg.simulation === false) {
+    const outcome = dg.raw_error ? `归档失败：${dg.raw_error}` : dg.raw_episode ? "已保存" : "正在归档";
+    $("dagger-status").textContent = `${dg.finish?.trigger === "manual" ? "手动" : "自动"}结束录制 · ${outcome} · ${dg.rows} 帧`;
+  }
 
   if (!state) return;
   const model = state.model;
@@ -583,8 +587,15 @@ $("dagger-focus").addEventListener("click", () => {
 });
 window.addEventListener("keydown", (event) => {
   const target = event.target;
-  if (!daggerKeyboard || !daggerOwner || event.repeat || target?.isContentEditable ||
-      ["INPUT", "TEXTAREA", "SELECT"].includes(target?.tagName) ||
+  if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || target?.isContentEditable ||
+      ["INPUT", "TEXTAREA", "SELECT"].includes(target?.tagName)) return;
+  if (event.key.toLowerCase() === "a" && !$("dagger-start").disabled &&
+      $("dagger-controls").getClientRects().length) {
+    event.preventDefault();
+    daggerCommand("start");
+    return;
+  }
+  if (!daggerKeyboard || !daggerOwner ||
       !$("dagger-controls").contains(target) || !["armed", "correcting", "returning"].includes(state?.dagger?.phase)) return;
   if (event.key === "4") { event.preventDefault(); toast("4 为脚本控制源，不适用于 G7 手部接管", true); return; }
   if (["1","2","3","5","6"].includes(event.key)) { event.preventDefault(); daggerCommand("key", event.key); }
