@@ -267,9 +267,7 @@ def test_evaluation_saves_calculated_results_and_downloads_without_hardware(http
     assert record["checkpoint"] == "run/9747"
     assert record["mode"] == "rtc"
     assert record["notes"] == "电机放置测试"
-    assert record["steps"] == [
-        {**step, "success": index < success_count} for index, step in enumerate(config["steps"])
-    ]
+    assert record["steps"] == [{**step, "success": index < success_count} for index, step in enumerate(config["steps"])]
     path = Path(saved["path"])
     assert path.parent == app.settings.evaluation_dir
     assert json.loads(path.read_text()) == record
