@@ -48,6 +48,7 @@ class LoopRunner(Runner):
         fresh = sample is not None and 0 <= time.monotonic_ns() - sample.received_monotonic_ns <= 100_000_000
         result.update(production_loop_mock=True, at_home=self.at_home)
         result["can_start"] &= fresh
+        result["can_finish"] = bool(self.hook and self.hook.rows and self.session.phase != "finished")
         return result
 
     def request(self, message):
@@ -91,7 +92,8 @@ class LoopRunner(Runner):
             selected[6:] = self.hook.to_checkpoint(self.feedback.effective_hand)
             return selected
         self.intervention_cycles += 1
-        self.hook.key = self.key
+        self.manual_finish = self.key == "stop"
+        self.hook.key = "" if self.manual_finish else self.key
         self.key = ""
         return self.hook.select(now, policy, observation)
 
@@ -100,7 +102,8 @@ class LoopRunner(Runner):
             if self.hook and self.hook.pending is not None:
                 self.hook.committed(result, arm, tick=tick, arm_publish_stamp=arm_publish_stamp, arm_events=arm_events)
                 self.feedback.mode = self.session.shape.mode
-                if self.session.phase == "finished":
+                if self.hook.rows and (self.manual_finish or self.session.phase == "confirmed"):
+                    self.session.phase = "finished"
                     self.hook.finish()  # the arm sidecar stays open for the last tick's send report
             self.arm_matches &= bool(np.array_equal(arm, self.current_policy_arm))
             self.writer_threads.add(threading.get_ident())

@@ -389,6 +389,7 @@ class LiveDaggerRunner(Runner):
         self.language_instruction, self.dataset_hz = str(language_instruction), dataset_hz
         self.last_accepted_sdk = np.asarray(hand_sdk_user, dtype=np.float64).copy()
         self.hook = None
+        self.manual_finish = False
         self.loop_lock = False
         self.at_home = False
         self.refused = None
@@ -506,9 +507,17 @@ class LiveDaggerRunner(Runner):
             # confirmation and the request's acknowledgement (``finish.finish_basis``).
             measurement_capability=mode_sources.posture_capability(self.posture_source),
         )
+        if self.hook is not None:
+            result["rows"] = len(self.hook.rows)
         result["can_start"] &= glove["fresh"] and self.cycles >= 3 and self.unready() is None
-        # Not the session's software "confirmed" alone: every check of ``finish`` must stand.
-        result["can_finish"] = bool(finish["ok"])
+        # The button ends a valid recording. Automatic completion still requires every check.
+        result["can_finish"] = bool(
+            self.session and self.session.phase != "finished"
+            and self.hook and self.hook.rows and not self.hook.write_error
+            and self.state == "running" and not self.done.is_set()
+        )
+        if self.hook and self.hook.finish_confirmation:
+            result["finish"] = self.hook.finish_confirmation
         return result
 
     FINISH_KEY = mode_sources.KEYS[GraspMode.HAND]
@@ -690,12 +699,6 @@ class LiveDaggerRunner(Runner):
                 if reason is not None:
                     self.refused = f"takeover refused: {reason}"
                     raise ValueError(self.refused)
-            if op == "finish" and self.session is not None:
-                # What the end of the takeover stands on, checked before anything is asked of the session.
-                evidence = self.finish_evidence()
-                if not evidence["ok"]:
-                    self.refused = f"finish refused: {evidence['reason']}"
-                    raise ValueError(self.refused)
             result = super().request(message)
             if message.get("op") == "start" and self.limits is not None:
                 self.session.limits = self.limits  # the range the backend accepts, in canonical radians
@@ -871,7 +874,8 @@ class LiveDaggerRunner(Runner):
                 selected[6:] = self.hook.to_checkpoint(self.feedback.effective_hand)
                 return selected
             self.intervention_cycles += 1
-            self.hook.key = self.key
+            self.manual_finish = self.key == "stop"
+            self.hook.key = "" if self.manual_finish else self.key
             self.key = ""
             try:
                 # What is wrong with the takeover itself, and only that, may still be refused.
@@ -941,9 +945,8 @@ class LiveDaggerRunner(Runner):
                     # acknowledgement from one older than the request.
                     accepted_ns = int(getattr(result, "sent_monotonic_ns", 0) or 0) or time.monotonic_ns()
                     self.session.commit(self.feedback.effective_hand, acceptance, accepted_ns=accepted_ns)
-                if self.session.phase == "finished":
-                    self.hook.finish_confirmation = self.finish_evidence(now)
-                    self.hook.finish()  # frames only; the arm sidecar stays open for the last report
+                if self.manual_finish or self.session.phase == "confirmed":
+                    self._finish_recording(now, manual=self.manual_finish)
             self.writer_threads.add(threading.get_ident())
             if len(self.writer_threads) != 1:
                 raise RuntimeError("multiple device writers")
@@ -951,6 +954,30 @@ class LiveDaggerRunner(Runner):
         finally:
             self.loop_lock = False
             self.lock.release()
+
+    def _finish_recording(self, now, *, manual):
+        # Called under the tick lock after the final command acknowledgement.
+        if (self.session.phase == "finished" or not self.hook.rows or self.done.is_set()
+                or self.state != "running" or self.hook.write_error):
+            return
+        evidence = self.finish_evidence(now)
+        if evidence["physical_state"] == mode_sources.POSTURE_STATE_FAULT:
+            if manual:
+                raise RuntimeError(evidence["physical_reason"])
+            return
+        if not evidence["ok"]:
+            if not manual:
+                return
+            # Successful local recording, without claiming Mode 2 or a v5 training basis.
+            evidence["finish_basis"] = "manual_recording_end"
+        evidence["trigger"] = "manual" if manual else "automatic"
+        evidence["automatic_conditions_met"] = evidence["ok"]
+        if manual and not evidence["ok"]:
+            evidence["automatic_condition_reason"] = evidence["reason"]
+            evidence.update(ok=True, reason=None)
+        self.session.phase = "finished"
+        self.hook.finish_confirmation = evidence
+        self.hook.finish()  # the arm sidecar stays open for the last report
 
     def record_arm_events(self, events):
         hook = getattr(self, "hook", None)

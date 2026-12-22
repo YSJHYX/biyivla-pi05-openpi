@@ -807,12 +807,8 @@ class OfflineDagger:
         """What the recording is. Complete only for a takeover that finished, with every frame
         written and every recorded tick's send report in.
 
-        A live takeover is complete when its end stood on something (``finish.finish_basis``): a measured
-        posture at Mode 2, or -- in a deployment that measures no hand posture -- the session's own
-        confirmation and the acknowledgement of that request, by the user's requirement
-        (grasp_mode_source.USER_REQUIREMENT), recorded as unconfirmed by a measurement. A posture that
-        was measured and is not there, a measurement that should be there and is not usable (a feedback
-        fault), or a finish without this request's acknowledgement leaves the recording incomplete.
+        A live recording may also end explicitly by the operator. This local completion
+        does not by itself supply a Mode 2 measurement or a v5 training basis.
         """
         finished = self.session.phase == "finished"
         if reason is None:
@@ -827,9 +823,7 @@ class OfflineDagger:
             elif self.sidecar_promised and not self.arm_reports_complete:
                 reason = "the last recorded tick has no arm send report"
             elif self.live and (self.finish_confirmation or {}).get("finish_basis") is None:
-                # A live takeover is complete only when its end stood on something: a measured posture at
-                # Mode 2, or the session's confirmation and this request's acknowledgement where nothing
-                # in the deployment measures a posture. Anything else is said, not passed as complete.
+                # Both manual and automatic ends must record what actually happened.
                 finish = self.finish_confirmation or {}
                 reason = "finished with no confirmation of the hand at Mode 2 ({}): {}".format(
                     finish.get("physical_state") or "unconfirmed", finish.get("reason") or finish.get("physical_reason")
