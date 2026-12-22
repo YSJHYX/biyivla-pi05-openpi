@@ -512,9 +512,13 @@ class LiveDaggerRunner(Runner):
         result["can_start"] &= glove["fresh"] and self.cycles >= 3 and self.unready() is None
         # The button ends a valid recording. Automatic completion still requires every check.
         result["can_finish"] = bool(
-            self.session and self.session.phase != "finished"
-            and self.hook and self.hook.rows and not self.hook.write_error
-            and self.state == "running" and not self.done.is_set()
+            self.session
+            and self.session.phase != "finished"
+            and self.hook
+            and self.hook.rows
+            and not self.hook.write_error
+            and self.state == "running"
+            and not self.done.is_set()
         )
         if self.hook and self.hook.finish_confirmation:
             result["finish"] = self.hook.finish_confirmation
@@ -957,8 +961,13 @@ class LiveDaggerRunner(Runner):
 
     def _finish_recording(self, now, *, manual):
         # Called under the tick lock after the final command acknowledgement.
-        if (self.session.phase == "finished" or not self.hook.rows or self.done.is_set()
-                or self.state != "running" or self.hook.write_error):
+        if (
+            self.session.phase == "finished"
+            or not self.hook.rows
+            or self.done.is_set()
+            or self.state != "running"
+            or self.hook.write_error
+        ):
             return
         evidence = self.finish_evidence(now)
         if evidence["physical_state"] == mode_sources.POSTURE_STATE_FAULT:
