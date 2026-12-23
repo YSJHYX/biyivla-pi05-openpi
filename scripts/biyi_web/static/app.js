@@ -249,8 +249,8 @@ function render() {
     : `接管起始模式：未配置，接管不会开始（${grasp.reason}）。`;
   $("dagger-status").textContent = dg?.available
     ? (dg.simulation === false
-      ? `实物 · ${dg.phase === "idle" && dg.refused ? `上次接管被拒：${dg.refused}。` : ""}手套闭合量 ${number(dg.glove?.closure)}（指尖 ${number(dg.glove?.aperture_mm, 1)} mm）· 手爪闭合量 ${number(dg.hand_closure)} · ${dg.phase} · 模式 ${dg.mode} · 录制 ${dg.rows} 帧。接管前让手套闭合量接近手爪闭合量；模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指。回初始位后按 2，满足条件自动结束，也可手动结束录制。${graspText}`
-      : `离线模拟 · ${dg.phase} · 实际模式 ${dg.mode} · 臂由策略控制 · 录制 ${dg.rows} 帧。模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指；4 为脚本源，G7 接管不适用。回初始位后按 2，满足条件自动结束，也可手动结束录制。`)
+      ? `实物 · ${dg.phase === "idle" && dg.refused ? `上次接管被拒：${dg.refused}。` : ""}手套闭合量 ${number(dg.glove?.closure)}（指尖 ${number(dg.glove?.aperture_mm, 1)} mm）· 手爪闭合量 ${number(dg.hand_closure)} · ${dg.phase} · 模式 ${dg.mode} · 录制 ${dg.rows} 帧。按 A 接管，首次有效纠正开录。接管前让手套闭合量接近手爪闭合量；模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指。点击“任务完成”，臂归位后启用数字键并按 2，确认后自动结束。也可点“手动结束 DAgger 录制”正常结束。${graspText}`
+      : `离线模拟 · ${dg.phase} · 实际模式 ${dg.mode} · 臂由策略控制 · 录制 ${dg.rows} 帧。模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指；4 为脚本源，G7 接管不适用。点击“任务完成”，臂归位后启用数字键并按 2，确认后自动结束。也可点“手动结束 DAgger 录制”正常结束。`)
     : (dg?.error || "G7 手部接管未启用");
   if (dg?.phase === "finished" && dg.simulation === false) {
     const outcome = dg.raw_error ? `归档失败：${dg.raw_error}` : dg.raw_episode ? "已保存" : "正在归档";

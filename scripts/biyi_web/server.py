@@ -1095,8 +1095,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                     name.rsplit(".", 1)[-1]
                 ]
                 self._send((STATIC_ROOT / name).read_bytes(), content_type + "; charset=utf-8")
-            elif path == "/favicon.ico":
-                self._send(b"", "image/x-icon", 204)
+            elif path == "/company-logo.png":
+                self._send((STATIC_ROOT / "company-logo.png").read_bytes(), "image/png")
+            elif path in ("/company-icon.svg", "/favicon.ico"):
+                self._send((STATIC_ROOT / "company-icon.svg").read_bytes(), "image/svg+xml")
             else:
                 self._json({"error": "未找到"}, 404)
         except (BrokenPipeError, ConnectionResetError):

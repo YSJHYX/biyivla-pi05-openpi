@@ -170,23 +170,7 @@ a {
   letter-spacing:-.6px;
 }
 
-.brand-mark {
-  width:37px;
-  height:41px;
-  background:var(--accent);
-  color:#10231f;
-  border-radius:11px;
-  font-size:39px;
-  font-weight:800;
-  line-height:.94;
-  text-align:center;
-  letter-spacing:-7px;
-  padding-right:5px;
-}
 
-.brand-mark span {
-  font-size:34px;
-}
 
 .brand small {
   display:block;
@@ -2019,4 +2003,24 @@ label,.model-content>.field>label,.model-content .field>label,.camera-config lab
 
 .camera-footer,.camera-footer b {
   font-size: .75rem;
+}
+
+.brand { flex-direction: column; align-items: flex-start; gap: 8px; }
+
+/* The source canvas is 2048 × 1710. Show the wordmark or just its left symbol. */
+.company-logo {
+  display: block;
+  flex: none;
+  width: 140px;
+  aspect-ratio: 1100 / 354;
+  background: white url("company-logo.png") 48.7% 46.76% / 186.18% auto no-repeat;
+  border-radius: 7px;
+}
+@media (max-width: 1050px) {
+  .company-logo {
+    width: 38px;
+    aspect-ratio: 1;
+    background-size: 568.89% auto;
+    background-position: 27.9% 46.74%;
+  }
 }
