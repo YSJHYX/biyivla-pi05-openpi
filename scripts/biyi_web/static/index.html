@@ -85,6 +85,46 @@
                 <button id="dagger-focus" class="button secondary" disabled>启用手型数字键</button>
                 <button id="dagger-finish" class="button secondary" disabled><svg><use href="#i-stop"/></svg>手动结束 DAgger 录制</button>
                 <p id="dagger-status" class="help">G7 手部接管未启用。</p>
+                <button id="dagger-copy-path" class="text-button" hidden>复制路径</button>
+                <div id="dagger-data-dir" class="help" hidden><span id="dagger-data-dir-label"></span> <button id="dagger-data-dir-edit" class="text-button">修改</button><span id="dagger-data-dir-warning"></span></div>
+                <div id="dagger-data-dir-editor" hidden>
+                  <input id="dagger-data-dir-input" type="text" placeholder="输入绝对路径，如 /mnt/archive/projects/biyivla_dagger" autocomplete="off" spellcheck="false">
+                  <button id="dagger-data-dir-browse" class="button secondary compact">浏览…</button>
+                  <button id="dagger-data-dir-apply" class="button primary compact">应用</button>
+                  <button id="dagger-data-dir-cancel" class="button secondary compact">取消</button>
+                </div>
+                <div id="dagger-data-dir-picker" hidden>
+                  <div class="picker-bar"><span class="picker-label">当前文件夹</span><code id="picker-path" class="picker-path"></code></div>
+                  <ul id="picker-list" class="picker-list"></ul>
+                  <div class="picker-bar">
+                    <button id="picker-up" class="button secondary compact">上级</button>
+                    <button id="picker-close" class="button secondary compact">取消</button>
+                    <button id="picker-choose" class="button primary compact">选择此文件夹</button>
+                    <input id="picker-newname" type="text" placeholder="新文件夹名" autocomplete="off" spellcheck="false">
+                    <button id="picker-create" class="button secondary compact">新建文件夹</button>
+                  </div>
+                </div>
+                <section id="dagger-review" hidden aria-label="录制审查">
+                  <p id="dagger-review-title" class="review-title">录制整理中…</p>
+                  <div class="review-grid">
+                    <figure class="review-frame"><img id="review-head" alt="头部相机录制回放"><span id="review-head-missing" class="help" hidden>该帧不存在</span><figcaption>头部相机</figcaption></figure>
+                    <figure class="review-frame"><img id="review-wrist" alt="腕部相机录制回放"><span id="review-wrist-missing" class="help" hidden>该帧不存在</span><figcaption>腕部相机</figcaption></figure>
+                  </div>
+                  <div class="review-controls">
+                    <button id="review-play" class="button secondary compact">播放</button>
+                    <button id="review-prev" class="button secondary compact" title="上一帧" aria-label="上一帧">◀</button>
+                    <input id="review-scrub" type="range" min="0" max="0" value="0" aria-label="回放帧">
+                    <button id="review-next" class="button secondary compact" title="下一帧" aria-label="下一帧">▶</button>
+                    <span id="review-time" class="subtle">0 / 0</span>
+                  </div>
+                  <p id="review-facts" class="help"></p>
+                  <p id="review-note" class="help"></p>
+                  <p id="review-target" class="help"></p>
+                  <div class="button-row review-actions">
+                    <button id="review-keep" class="button primary compact">保留</button>
+                    <button id="review-discard" class="button secondary compact">丢弃</button>
+                  </div>
+                </section>
               </section>
               <div id="emergency-snapshot-panel" class="emergency-snapshot" hidden><div><strong>紧急停止关节角快照</strong><a id="download-emergency-snapshot" class="text-button" href="/api/robot/emergency-snapshot" download>下载 JSON</a></div><code id="emergency-snapshot-path"></code><p id="emergency-snapshot-message" class="help"></p></div>
             </div>

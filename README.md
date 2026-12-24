@@ -213,7 +213,8 @@ ssh -L 7860:127.0.0.1:7860 <用户>@<机器人电脑IP>
 | `--avp-root` | `Settings.avp_root` | AVP-SG100 仓库根（能导入 `sg100_teleop`） |
 | `--emergency-snapshot-dir` | `data/emergency_stops` | 紧急停止关节角 JSON 的保存目录 |
 | `--evaluation-dir` | `data/evaluations` | 评估 JSON 的保存目录 |
-| `--dagger-raw-dir` | `data/g7_dagger` | G7 接管录制目录 |
+| `--dagger-raw-dir` | `data/g7_dagger` | G7 接管录制目录（进行中与待审查的录制的工作目录，见 4.5） |
+| `--dagger-data-dir` | `/mnt/archive/projects/biyivla_dagger`（模拟控制台为 `data/g7_dagger_sim_data`） | DAgger 数据**保留**到的文件夹；页面上“修改”应用的目录记在 `data/dagger_data_dir.json`（模拟为 `dagger_data_dir.sim.json`），下次启动沿用，本参数优先。也可以在 G7 面板里随时改（见 4.5） |
 | `--g05-root`、`--g05-checkpoint-root`、`--g05-python` | 仓库旁的 `TestVLA`、自动识别、`$G05_PYTHON` | g05 模型的位置与环境 |
 | G7 接管 | 见第 4 节 | `--dagger-live`、`--glove-port`、`--glove-sdk-dir`、`--closure-source`、`--aperture-neutral-mm`、`--aperture-active-mm`、`--closure-evidence`、`--dagger-mode`、`--policy-grasp-mode`、`--dagger-sim-socket` |
 | `--no-station-lock` | 关 | 真机客户端不取工位运动锁（工位负责人的选择：此后不再检查是否有其他发送方、是否重启、手是否已停） |
@@ -240,7 +241,7 @@ ssh -L 7860:127.0.0.1:7860 <用户>@<机器人电脑IP>
 
 页面：`/`（控制台）、`/evaluation`（评估页）。静态：`/app.js`、`/style.css`、`/evaluation.html`、`/evaluation.js`、`/evaluation.css`、`/company-logo.png`、`/company-icon.svg`（也是 `/favicon.ico`）。
 
-接口：`GET /api/state`、`/api/models`、`/api/checkpoints`、`/api/devices`、`/api/logs`、`/api/evaluations/config`、`/api/evaluations/<文件>`、`/api/robot/emergency-snapshot`、`/api/cameras/raw/<相机>`、`/stream/head.mjpg`、`/stream/wrist.mjpg`；`POST /api/model/start`、`/api/model/stop`、`/api/cameras/start`、`/api/cameras/stop`、`/api/robot/prepare`、`/api/robot/enable`、`/api/robot/handoff`、`/api/robot/stop`、`/api/robot/emergency-stop`、`/api/inference`、`/api/dagger/start`、`/api/dagger/done`、`/api/dagger/key`、`/api/dagger/finish`、`/api/evaluations`。POST 需要本机 Host、同源 Origin 与页面的控制令牌。
+接口：`GET /api/state`、`/api/models`、`/api/checkpoints`、`/api/devices`、`/api/logs`、`/api/evaluations/config`、`/api/evaluations/<文件>`、`/api/robot/emergency-snapshot`、`/api/cameras/raw/<相机>`、`/api/dagger/review/<head|right_wrist>/<帧号>.jpg`（仅待审查录制自己的媒体目录）、`/stream/head.mjpg`、`/stream/wrist.mjpg`；`POST /api/model/start`、`/api/model/stop`、`/api/cameras/start`、`/api/cameras/stop`、`/api/robot/prepare`、`/api/robot/enable`、`/api/robot/handoff`、`/api/robot/stop`、`/api/robot/emergency-stop`、`/api/inference`、`/api/dagger/start`、`/api/dagger/done`、`/api/dagger/key`、`/api/dagger/finish`、`/api/dagger/keep`、`/api/dagger/discard`、`/api/evaluations`。POST 需要本机 Host、同源 Origin 与页面的控制令牌。
 
 ### 3.6 pi05 与 g05 的推理区别
 
@@ -296,10 +297,11 @@ python -I -B scripts/biyi_real/make_closure_evidence.py --out <新目录>/closur
 2. 在 G7 面板按 **A** 或点“G7 手部接管”。只接管 SG100，RM65 继续执行策略。**第一条真正生效的人工纠正自动开始录制**，接管之前的轨迹不写入。
 3. 纠正完成后点“任务完成”（Done），等策略把臂带回初始位。点“启用手型数字键”，保持面板焦点，按 **2** 切回 HAND（Mode 2）。满足下方的自动结束条件后本条自动结束，不需要再点结束。
 4. 已有有效纠正时，也可以点“手动结束 DAgger 录制”正常收尾，不必等自动条件。手动与自动只收尾一次。
+5. **审查并保留 / 丢弃**：接管结束后录制不自动归档，面板下方展开审查区块（没接过管就没有这个区块）。整理完成后并排回放头部与腕部两路原始画面（播放 / 暂停、帧滑块、单步），核对无误点**保留**才写入 RAW（写到哪由“DAgger 数据保存位置”决定，见 4.5；区块里会写明目标文件名）；点**丢弃**则把这条录制从录制目录**删除**，只留一条几百字节的记录（需第二次点击确认）。一条录制只决定一次。
 
 结束时手保持在最后姿态，策略继续控制臂。**一次真机运行只能接管一次。**
 
-**停止与急停**：需要立即停止时直接用“停止执行”或“紧急停止”，不用等录制写盘。真机客户端原生的 D 是紧急撤权，不是网页的手动结束键。提前停止不会把未完成的录制改成成功；已经完成的录制也不会因为随后停止而重复归档。
+**停止与急停**：需要立即停止时直接用“停止执行”或“紧急停止”，不用等录制写盘。真机客户端原生的 D 是紧急撤权，不是网页的手动结束键。提前停止不会把未完成的录制改成成功。点“停止执行”时如果还有没审查的录制，页面会先问一次：“确定 = 停止并删除这条录制；取消 = 回到页面先审查”。急停、故障、终端 Ctrl-C、关闭控制台这类无法问答的退出：录制留在录制目录里、不归档，日志和页面写明位置（见 4.5 的事后归档）。
 
 ### 4.3 自动结束的条件
 
@@ -327,9 +329,31 @@ python -I -B scripts/biyi_real/make_closure_evidence.py --out <新目录>/closur
 
 ### 4.5 录制结果
 
-控制台每次启动真机客户端时新建一个私有目录 `data/g7_dagger/<时间戳>/`（权限 0700），内含 `runner.sock` 与 `episodes/`。接管结束后写成 RAW v4 `hand_only_v1`：`episodes/raw/episode_XXXXXX.npz` + `episode_XXXXXX_media/{head,right_wrist}/rgb/*.jpg` + `metadata.json`，并带录制时的内容身份（`_identity.json`），之后任何一项被改动都会被 curator 拒绝（`RAW_CHANGED_AFTER_RECORDING`）。元数据如实写 `episode_source = online_takeover`、`input_source = glove`、`episode_tags` 含 `dagger`、结束方式与确认方。
+**工作目录**：控制台每次启动真机客户端时新建一个私有目录 `data/g7_dagger/<时间戳>/`（权限 0700），内含 `runner.sock` 与 `episodes/`。进行中、待审查、未决定的录制都在 `episodes/<录制>/`，始终在本机（`data/` 已被 git 忽略），扩容分区没挂载或路径填错都不影响录制本身。
 
-要让数据工程操作台处理这批数据，把该 `raw/` 目录放进一个批次目录（如 `/data/vla_runs/<批次名>/raw`），或在操作台配置里用 `[run_overrides.<批次名>] raw_root` 映射过去。
+**保留 = 写入数据文件夹**：接管结束、整理（媒体排空 + 校验）完成后，页面上点**保留**才写成 RAW v4 `hand_only_v1`：`<数据文件夹>/raw/episode_XXXXXX.npz` + `episode_XXXXXX_media/{head,right_wrist}/rgb/*.jpg` + `metadata.json`，并带录制时的内容身份（`episode_XXXXXX_identity.json`），之后任何一项被改动都会被 curator 拒绝（`RAW_CHANGED_AFTER_RECORDING`）。元数据如实写 `episode_source = online_takeover`、`input_source = glove`、`episode_tags` 含 `dagger`、结束方式与确认方。**所有运行保留下来的 episode 累积在同一个 `raw/` 里**，编号接着往下排（每条 RAW 自带自己的任务指令）；想按任务分开，就在采集前把数据文件夹换掉。保留成功后工作副本的 `media/` 会被删掉（RAW 里已有同一批画面），`frames.jsonl` 等小文本文件留在原地。数据文件夹默认是扩容分区上的 **`/mnt/archive/projects/biyivla_dagger`**（约 288G 的 ProjectArchive 分区，`/mnt/archive` 开机自动挂载）：
+
+- G7 面板显示“DAgger 数据保存位置：<文件夹>”，审查区块写明“保留后将保存到：<文件夹>/raw/episode_00000N.npz”，保留成功后状态行给出完整路径并带“复制路径”。
+- 点“修改”可以输入绝对路径或从页面内的文件夹选择框里选（选择框里可以“新建文件夹”）。**应用**时服务端校验：绝对路径、已存在且是目录、当前用户可写、不在代码仓库工作树里、不是系统位置——任何一项不过都提示“**请检查您输入的路径是否正确**”（后跟具体原因），原目录继续有效；目标磁盘剩余不足 20 GB 时给提醒（不拒绝），`/mnt/archive` 没挂载时这个提醒会暴露它。
+- `--dagger-data-dir <路径>` 是启动参数，优先于页面上应用过的目录（记录在 `data/dagger_data_dir.json`，模拟控制台用自己的 `data/dagger_data_dir.sim.json` 与默认目录 `data/g7_dagger_sim_data`）。
+- keep 请求把当前文件夹带给 runner，runner 再校验一遍（绝对、存在、是目录、可写）；运行中把文件夹改错再点保留会被拒并提示同一句话，录制原样留在工作目录，改回正确路径后可重试。共享文件夹里若有上一次写盘中断留下的没有 npz 的 `episode_XXXXXX_media/`，保留会失败并点名那个目录，不会自动删除。
+
+**丢弃 = 删除**：点丢弃（二次确认后）把 `episodes/<录制>/` 整个删除，只在 `<该次运行>/discarded/<录制>.json` 留一条几百字节的记录（时间、帧数、任务指令、结束方式），控制台日志记一行。删除中途失败会如实报告还剩什么，可以重试。
+
+**没有审查就退出的录制**（急停、故障、终端 Ctrl-C、关闭控制台）**不会被归档也不会被删除**：它原样留在 `episodes/<录制>/`，控制台日志写明目录，页面给出事后归档命令；整理已完成、校验通过的录制用
+
+```bash
+python -m scripts.biyi_real.dagger_raw <该次运行的>/episodes/<录制目录> --raw-root <数据文件夹>/raw
+```
+
+即可补写（校验不通过的录制该命令会拒绝并给出原因）。
+
+**让数据工程操作台处理这个文件夹**：在数据工程仓的 `ui.toml`（本机配置，本仓不改）里把数据文件夹或其上级加进 `allowed_raw_roots` 与 `allowed_data_roots`，并用批次名映射：
+
+```toml
+[run_overrides.biyivla_dagger]
+raw_root = "/mnt/archive/projects/biyivla_dagger/raw"
+```
 
 ### 4.6 离线排练（不接真机）
 
@@ -339,7 +363,7 @@ python -I -B scripts/biyi_real/make_closure_evidence.py --out <新目录>/closur
 PYTHONPATH=<AVP-SG100 仓库根> <真机环境的 python> -m scripts.biyi_web.dagger_loop_mock --socket <私有目录>/runner.sock --raw <录制目录>
 ```
 
-控制台带 `--dagger-sim-socket <同一套接字>` 连接它；模拟控制台拒绝启动真实相机、模型与设备。只接手套与 SG100、不接臂的实物排练工具在 AVP-SG100 仓：`python -m sg100_teleop.run_g7_takeover_check`。
+控制台带 `--dagger-sim-socket <同一套接字>` 连接它；模拟控制台拒绝启动真实相机、模型与设备。排练走的就是正式的审查链：接管结束后页面上会出现同样的审查区块（包括保存位置行与文件夹选择框），点**保留**会把一条带合成标记的 RAW 写进模拟控制台自己的数据文件夹 `data/g7_dagger_sim_data/raw/`（发布器本来就会拒绝合成数据），与真机数据互不混合；丢弃同样会删除录制、留记录。只接手套与 SG100、不接臂的实物排练工具在 AVP-SG100 仓：`python -m sg100_teleop.run_g7_takeover_check`。
 
 ## 5. 效果评估页
 

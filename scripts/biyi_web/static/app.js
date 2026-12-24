@@ -15,6 +15,14 @@ let token = "";
 let daggerOwner = null;
 let daggerSequence = 0;
 let daggerKeyboard = false;
+// The takeover recording under review: which frame is shown, whether it plays, and the discard
+// button's second-click window. The block only exists while a recording waits for its operator.
+let reviewFrame = 0;
+let reviewPlaying = false;
+let reviewTimer = null;
+let reviewToken = null;
+let discardArmed = 0;
+const reviewSrc = { head: null, wrist: null };
 let cursor = 0;
 let displayedLogs = 0;
 let online = false;
@@ -247,15 +255,31 @@ function render() {
   const graspText = !grasp ? ""
     : grasp.policy ? `接管起始模式 ${grasp.policy}（${grasp.trusted ? "可信读数" : "操作者配置，未经可信读数确认"}）。`
     : `接管起始模式：未配置，接管不会开始（${grasp.reason}）。`;
+  const review = dg?.available ? dg.review : null;
   $("dagger-status").textContent = dg?.available
     ? (dg.simulation === false
       ? `实物 · ${dg.phase === "idle" && dg.refused ? `上次接管被拒：${dg.refused}。` : ""}手套闭合量 ${number(dg.glove?.closure)}（指尖 ${number(dg.glove?.aperture_mm, 1)} mm）· 手爪闭合量 ${number(dg.hand_closure)} · ${dg.phase} · 模式 ${dg.mode} · 录制 ${dg.rows} 帧。按 A 接管，首次有效纠正开录。接管前让手套闭合量接近手爪闭合量；模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指。点击“任务完成”，臂归位后启用数字键并按 2，确认后自动结束。也可点“手动结束 DAgger 录制”正常结束。${graspText}`
       : `离线模拟 · ${dg.phase} · 实际模式 ${dg.mode} · 臂由策略控制 · 录制 ${dg.rows} 帧。模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指；4 为脚本源，G7 接管不适用。点击“任务完成”，臂归位后启用数字键并按 2，确认后自动结束。也可点“手动结束 DAgger 录制”正常结束。`)
-    : (dg?.error || "G7 手部接管未启用");
+    : (dg?.review_orphan
+      ? `上次运行有一条未处理的接管录制（${dg.review_orphan.frames ?? "?"} 帧，未归档）。事后归档：${dg.review_orphan.command}`
+      : dg?.error || "G7 手部接管未启用");
   if (dg?.phase === "finished" && dg.simulation === false) {
-    const outcome = dg.raw_error ? `归档失败：${dg.raw_error}` : dg.raw_episode ? "已保存" : "正在归档";
-    $("dagger-status").textContent = `${dg.finish?.trigger === "manual" ? "手动" : "自动"}结束录制 · ${outcome} · ${dg.rows} 帧`;
+    const outcome = review?.decision === "kept"
+      ? `已保留 · 已保存到 ${review.raw_episode || ""}`
+      : review?.decision === "discarded" ? `已丢弃 · ${dg.rows} 帧`
+      : review?.state === "archiving" ? "正在归档…"
+      : review?.state === "keep_failed" ? `归档失败：${review.reason || "请查看日志"}`
+      : review ? `等待审查 · ${dg.rows} 帧`
+      : (dg.raw_error ? `归档失败：${dg.raw_error}` : dg.raw_episode ? "已保留" : "正在归档");
+    $("dagger-status").textContent = `${dg.finish?.trigger === "manual" ? "手动" : "自动"}结束录制 · ${outcome}`;
   }
+  renderReview(dg, review);
+  // The save location, shown while a takeover runner exists; the review block names which episode
+  // number the next keep takes there.
+  $("dagger-data-dir").hidden = !(online && dg?.available && dg.data_dir);
+  $("dagger-data-dir-label").textContent = dg?.data_dir ? `DAgger 数据保存位置：${dg.data_dir}` : "";
+  $("dagger-data-dir-warning").textContent = dg?.data_dir_warning || "";
+  $("dagger-copy-path").hidden = !(dg?.available && review?.decision === "kept" && review.raw_episode);
 
   if (!state) return;
   const model = state.model;
@@ -581,6 +605,239 @@ async function daggerCommand(op, key) {
 $("dagger-start").addEventListener("click", () => daggerCommand("start"));
 $("dagger-done").addEventListener("click", () => daggerCommand("done"));
 $("dagger-finish").addEventListener("click", () => daggerCommand("finish"));
+
+// The review of a finished takeover's recording: both recorded camera streams side by side, the
+// frame each recorded row shows, and the one decision the recording takes. The block is hidden
+// until there is a recording to decide; nothing is fetched while it is hidden.
+function renderReview(dg, review) {
+  const shown = Boolean(online && dg?.available && dg.state === "running" && review && !review.decision);
+  $("dagger-review").hidden = !shown;
+  if (!shown) {
+    stopReviewPlayback();
+    for (const id of ["head", "wrist"]) {
+      reviewSrc[id] = null;
+      $(`review-${id}`).removeAttribute("src");
+    }
+    return;
+  }
+  if (reviewToken !== review.media_dir) {
+    reviewToken = review.media_dir;
+    reviewFrame = 0;
+    setReviewPlaying(false);
+    disarmDiscard();
+    $("review-scrub").max = Math.max(0, (review.frames || 1) - 1);
+    $("review-scrub").value = 0;
+  }
+  $("dagger-review-title").textContent = ({
+    finalizing: "录制整理中…",
+    review: "请回放审查这条录制，然后保留或丢弃",
+    unkeepable: "这条录制不能保留",
+    archiving: "正在归档…",
+    keep_failed: "归档失败，可重试保留或改为丢弃",
+  })[review.state] || review.state;
+  const hz = review.hz || 30;
+  $("review-facts").textContent = [
+    review.instruction ? `指令「${review.instruction}」` : null,
+    `${review.frames} 帧 · ${review.duration_s ?? "—"} 秒（${hz} Hz）`,
+    `${review.end?.trigger === "manual" ? "手动" : "自动"}结束${review.end?.automatic_conditions_met ? "（满足自动结束条件）" : ""}`,
+    `起始模式 ${review.mode?.value ?? "—"}${review.mode?.trusted ? "" : "（未经可信读数确认）"}`,
+  ].filter(Boolean).join(" · ");
+  $("review-note").textContent = review.reason ? `不能保留的原因：${review.reason}` : "";
+  $("review-target").textContent = dg?.data_dir
+    ? `保留后将保存到：${dg.data_dir}/raw/episode_${String(dg.data_dir_next_episode ?? 0).padStart(6, "0")}.npz`
+    : "";
+  disable("review-keep", !["review", "keep_failed"].includes(review.state));
+  disable("review-discard", !["review", "unkeepable", "keep_failed"].includes(review.state));
+  setReviewFrame(Math.min(reviewFrame, Math.max(0, (review.frames || 1) - 1)), review);
+  if (reviewPlaying) startReviewTimer(hz); else stopReviewTimer();
+}
+
+function setReviewFrame(k, review = state?.dagger?.review) {
+  const frames = Number(review?.frames || 0);
+  if (!frames) return;
+  reviewFrame = Math.min(Math.max(0, k), frames - 1);
+  $("review-scrub").value = reviewFrame;
+  $("review-time").textContent = `${reviewFrame + 1} / ${frames} · ${(reviewFrame / (review.hz || 30)).toFixed(2)} 秒`;
+  // Which recorded frame the row shows is the row's own (the runner read it from the recording);
+  // only a recording whose frames are not the plain sequence carries the mapping.
+  const mapping = Array.isArray(review?.frame_index) ? review.frame_index : null;
+  for (const [role, id] of [["head", "head"], ["right_wrist", "wrist"]]) {
+    const index = mapping ? mapping[reviewFrame] : reviewFrame;
+    const source = `/api/dagger/review/${role}/${String(index ?? reviewFrame).padStart(6, "0")}.jpg`;
+    if (reviewSrc[id] !== source) {
+      reviewSrc[id] = source;
+      const image = $(`review-${id}`);
+      image.src = source;
+      image.hidden = false;
+      $(`review-${id}-missing`).hidden = true;
+    }
+  }
+}
+
+function setReviewPlaying(playing) {
+  reviewPlaying = playing;
+  $("review-play").textContent = playing ? "暂停" : "播放";
+}
+
+function startReviewTimer(hz) {
+  stopReviewTimer();
+  reviewTimer = setInterval(() => {
+    const frames = Number(state?.dagger?.review?.frames || 0);
+    if (!frames || reviewFrame + 1 >= frames) {
+      setReviewPlaying(false);
+      stopReviewTimer();
+      return;
+    }
+    setReviewFrame(reviewFrame + 1);
+  }, Math.max(33, Math.round(1000 / (hz || 30))));
+}
+
+function stopReviewTimer() {
+  if (reviewTimer) {
+    clearInterval(reviewTimer);
+    reviewTimer = null;
+  }
+}
+
+function stopReviewPlayback() {
+  if (reviewPlaying) setReviewPlaying(false);
+  stopReviewTimer();
+}
+
+function disarmDiscard() {
+  discardArmed = 0;
+  $("review-discard").textContent = "丢弃";
+}
+
+$("review-play").addEventListener("click", () => {
+  setReviewPlaying(!reviewPlaying);
+  const review = state?.dagger?.review;
+  const frames = Number(review?.frames || 0);
+  if (reviewPlaying && frames && reviewFrame + 1 >= frames) setReviewFrame(0, review);
+  if (reviewPlaying) startReviewTimer(review?.hz || 30); else stopReviewTimer();
+});
+$("review-scrub").addEventListener("input", () => {
+  setReviewPlaying(false);
+  stopReviewTimer();
+  setReviewFrame(Number($("review-scrub").value));
+});
+$("review-prev").addEventListener("click", () => { setReviewPlaying(false); stopReviewTimer(); setReviewFrame(reviewFrame - 1); });
+$("review-next").addEventListener("click", () => { setReviewPlaying(false); stopReviewTimer(); setReviewFrame(reviewFrame + 1); });
+$("review-keep").addEventListener("click", () => daggerCommand("keep"));
+$("review-discard").addEventListener("click", () => {
+  // Real corrections are expensive to take again: the discard takes a second click within a few
+  // seconds of the first.
+  const now = Date.now();
+  if (discardArmed && now - discardArmed <= 5000) {
+    disarmDiscard();
+    daggerCommand("discard");
+    return;
+  }
+  discardArmed = now;
+  $("review-discard").textContent = "确认丢弃";
+  setTimeout(() => { if (discardArmed === now) disarmDiscard(); }, 5200);
+});
+for (const id of ["head", "wrist"]) {
+  $(`review-${id}`).addEventListener("error", () => {
+    reviewSrc[id] = null;
+    $(`review-${id}`).hidden = true;
+    $(`review-${id}-missing`).hidden = false;
+  });
+}
+window.addEventListener("pagehide", stopReviewPlayback);
+
+// The save location's editor and its in-page folder picker. "应用" checks with the server and
+// remembers the folder for the next start; whatever it says, the previous folder stands.
+function daggerDataDirEditor(open) {
+  $("dagger-data-dir-editor").hidden = !open;
+  if (open) {
+    $("dagger-data-dir-input").value = state?.dagger?.data_dir || "";
+    $("dagger-data-dir-picker").hidden = true;
+  }
+}
+
+async function applyDaggerDataDir(path) {
+  try {
+    await api("/api/dagger/data-dir", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Control-Token": token },
+      body: JSON.stringify({ path }),
+    });
+    toast(`DAgger 数据保存位置已设为 ${path}`);
+    daggerDataDirEditor(false);
+    $("dagger-data-dir-picker").hidden = true;
+    await refreshState();
+    return true;
+  } catch (error) {
+    toast(error.message, true);
+    return false;
+  }
+}
+
+let pickerPath = null;
+let pickerParent = null;
+
+async function browseDaggerDataDir(path) {
+  try {
+    const view = await api(`/api/dagger/data-dir/browse?path=${encodeURIComponent(path || "")}`);
+    pickerPath = view.path;
+    pickerParent = view.parent;
+    $("dagger-data-dir-picker").hidden = false;
+    $("picker-path").textContent = view.path;
+    $("picker-up").disabled = !view.parent;
+    const list = $("picker-list");
+    list.replaceChildren();
+    for (const name of view.directories) {
+      const child = view.path === "/" ? `/${name}` : `${view.path}/${name}`;
+      const item = document.createElement("li");
+      const button = document.createElement("button");
+      button.className = "text-button";
+      button.textContent = name + "/";
+      button.addEventListener("click", () => browseDaggerDataDir(child));
+      item.append(button);
+      list.append(item);
+    }
+    if (!view.directories.length) {
+      const empty = document.createElement("li");
+      empty.className = "help";
+      empty.textContent = "（没有子文件夹）";
+      list.append(empty);
+    }
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+$("dagger-data-dir-edit").addEventListener("click", () => daggerDataDirEditor(true));
+$("dagger-data-dir-cancel").addEventListener("click", () => daggerDataDirEditor(false));
+$("dagger-data-dir-apply").addEventListener("click", () => applyDaggerDataDir($("dagger-data-dir-input").value.trim()));
+$("dagger-data-dir-browse").addEventListener("click", () => browseDaggerDataDir($("dagger-data-dir-input").value.trim()));
+$("picker-up").addEventListener("click", () => browseDaggerDataDir(pickerParent));
+$("picker-create").addEventListener("click", async () => {
+  const name = $("picker-newname").value.trim();
+  if (!name || !pickerPath) return;
+  try {
+    const view = await api("/api/dagger/data-dir/create", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Control-Token": token },
+      body: JSON.stringify({ parent: pickerPath, name }),
+    });
+    $("picker-newname").value = "";
+    await browseDaggerDataDir(view.path);
+  } catch (error) {
+    toast(error.message, true);
+  }
+});
+$("picker-choose").addEventListener("click", () => applyDaggerDataDir(pickerPath));
+$("picker-close").addEventListener("click", () => { $("dagger-data-dir-picker").hidden = true; });
+$("dagger-copy-path").addEventListener("click", async () => {
+  const path = state?.dagger?.review?.raw_episode;
+  if (!path) return;
+  try {
+    await navigator.clipboard.writeText(path);
+    toast(`已复制：${path}`);
+  } catch (_) {
+    toast(`路径：${path}`);
+  }
+});
 $("dagger-focus").addEventListener("click", () => {
   daggerKeyboard = true;
   $("dagger-controls").focus();
@@ -601,9 +858,28 @@ window.addEventListener("keydown", (event) => {
   if (["1","2","3","5","6"].includes(event.key)) { event.preventDefault(); daggerCommand("key", event.key); }
 });
 const daggerSimulation = () => Boolean(state?.dagger?.available) && state.dagger.simulation !== false;
-$("robot-stop").addEventListener("click", () => mutate("robot-stop", "/api/robot/stop", {},
-  state?.dagger?.simulation === false ? "接管录制已关闭，正在退出真机客户端"
-    : daggerSimulation() ? "模拟执行已停止" : "已发送 Ctrl-C，正在退出真机客户端"));
+$("robot-stop").addEventListener("click", async () => {
+  // A recording that still waits for its operator is offered before the stop: 确定 deletes it and
+  // stops; 取消 goes back to the review. The stop itself is never refused.
+  const review = state?.dagger?.available ? state.dagger.review : null;
+  const waiting = review && !review.decision;
+  if (waiting && typeof window.confirm === "function") {
+    const deletable = ["review", "unkeepable", "keep_failed", "discard_failed"].includes(review.state);
+    const message = deletable
+      ? "有 1 条接管录制尚未审查。确定 = 停止并删除这条录制；取消 = 回到页面先审查"
+      : "有 1 条接管录制正在整理，停止后它将留在录制目录里、不归档。仍要停止吗？";
+    if (!window.confirm(message)) return;
+    if (deletable) await daggerCommand("discard");
+  }
+  if (!waiting) {
+    return mutate("robot-stop", "/api/robot/stop", {},
+      state?.dagger?.simulation === false ? "接管录制已关闭，正在退出真机客户端"
+        : daggerSimulation() ? "模拟执行已停止" : "已发送 Ctrl-C，正在退出真机客户端");
+  }
+  return mutate("robot-stop", "/api/robot/stop", {},
+    state?.dagger?.simulation === false ? "已删除未审查的录制，正在退出真机客户端"
+      : daggerSimulation() ? "已删除未审查的录制，模拟执行已停止" : "已删除未审查的录制，正在退出真机客户端");
+});
 $("robot-emergency-stop").addEventListener("click", () => mutate("robot-emergency-stop", "/api/robot/emergency-stop", {},
   state?.dagger?.simulation === false ? "紧急停止已触发：D 禁用 → 保存 JSON → Ctrl-C；接管已锁定"
     : daggerSimulation() ? "模拟急停已锁定" : "紧急停止已触发：D 禁用 → 保存 JSON → Ctrl-C"));

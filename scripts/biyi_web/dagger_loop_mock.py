@@ -1,4 +1,12 @@
-"""Private IPC harness around the actual production control loop, mock devices only."""
+"""Private IPC harness around the actual production control loop, mock devices only.
+
+The rehearsal of a takeover runs the production decision path too: when the takeover has
+finished and its last send report is in, the recording stops for the operator's review
+(``scripts/biyi_real/dagger_review.py``, the module the live runner uses), and a keep writes a
+RAW episode into this rehearsal's ``--raw`` directory. A rehearsal recording is marked synthetic
+in its own manifest, and so is the RAW episode written from it; the data-engineering publisher
+refuses that, as it should.
+"""
 
 import argparse
 import os
@@ -16,6 +24,7 @@ from sg100_teleop.control.g7_web_sim import Runner
 from sg100_teleop.robot.sg100_driver import SG100HardwareMap
 from sg100_teleop.tracking.hand_source import HandInputSample
 
+from scripts.biyi_real import dagger_review
 from scripts.biyi_real import run_pi05_real
 from scripts.biyi_real import runtime
 from scripts.biyi_real.offline_dagger import OfflineDagger
@@ -24,6 +33,10 @@ from scripts.biyi_real.offline_dagger import OfflineDagger
 # the checkpoint hand backend speaks SG100 SDK-user radians.
 HAND_MAP = SG100HardwareMap()
 SENDER_DELAY_NS = 10_000_000  # the 100 Hz sender picks a target up within one period
+# The rehearsal's task instruction, in the recording's manifest and in the RAW a keep writes; a
+# RAW episode of an empty instruction is refused, rehearsal or not.
+REHEARSAL_INSTRUCTION = "offline G7 motor"
+REHEARSAL_HZ = 30.0
 
 
 class LoopStoppedError(RuntimeError):
@@ -39,6 +52,9 @@ class LoopRunner(Runner):
         self.loop_lock = False
         self.current_policy_arm = np.zeros(6)
         self.at_home = False
+        # The finished takeover's recording, from its finalization to the operator's decision --
+        # the same object the live runner holds, so the rehearsal decides as production does.
+        self.review = None
         self.thread = threading.Thread(target=self.run_policy, daemon=True)
         self.thread.start()
 
@@ -49,21 +65,74 @@ class LoopRunner(Runner):
         result.update(production_loop_mock=True, at_home=self.at_home)
         result["can_start"] &= fresh
         result["can_finish"] = bool(self.hook and self.hook.rows and self.session.phase != "finished")
+        result["review"] = None if self.review is None else self.review.snapshot()
         return result
 
     def request(self, message):
         with self.lock:
+            op = message.get("op")
+            if op in ("keep", "discard"):
+                return self._decide(op, message)
             result = super().request(message)
-            if message.get("op") == "start":
+            if op == "start":
                 try:
                     # Readiness and session activation occur under the same lock.
-                    self.hook = OfflineDagger(self.session, lambda now: self.feedback, self.episode)
+                    self.hook = OfflineDagger(
+                        self.session,
+                        lambda now: self.feedback,
+                        self.episode,
+                        language_instruction=REHEARSAL_INSTRUCTION,
+                        dataset_hz=REHEARSAL_HZ,
+                    )
+                    self.review = None
                 except Exception:
                     self.state = "fault"
                     raise
             return result
 
+    def _decide(self, op, message):
+        """The operator's keep or discard, with the ownership, freshness and sequence rules of the
+        runner's other session commands. A keep's RAW write runs on its own thread; the rehearsal's
+        RAW is marked synthetic, exactly as its recording is."""
+        if not 0 <= time.monotonic_ns() - message.get("issued", 0) <= 100_000_000:
+            raise ValueError("expired IPC command")
+        if self.review is None:
+            raise ValueError("no recording is waiting for a decision")
+        if message.get("owner") != self.owner:
+            raise ValueError("session ownership required")
+        sequence = message.get("sequence")
+        if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence != self.sequence + 1:
+            raise ValueError("stale command")
+        if self.state != "running":
+            raise ValueError("runner safety latch is closed")
+        allowed = dagger_review.MAY_KEEP if op == "keep" else dagger_review.MAY_DISCARD
+        if self.review.state not in allowed:
+            raise ValueError(
+                f"the recording is {self.review.state}, not reviewable: "
+                f"{self.review.error or 'its decision is made or being made'}"
+            )
+        self.sequence = sequence
+        if op == "keep":
+            # The console sends the data dir of this keep; the runner checks it for itself.
+            reason = dagger_review.validate_data_dir(message.get("data_dir"))
+            if reason is not None:
+                raise ValueError(f"{dagger_review.DATA_DIR_MESSAGE}（{reason}）")
+            data_dir = str(message["data_dir"])
+
+            def write():
+                self.review.keep(data_dir)
+
+            self.review.thread = threading.Thread(target=write, name="g7-dagger-raw", daemon=True)
+            self.review.state = dagger_review.ARCHIVING
+            self.review.thread.start()
+        else:
+            self.review.discard()
+        return self.snapshot()
+
     def close_recording(self):
+        review = getattr(self, "review", None)
+        if review is not None and review.thread is not None and review.thread.is_alive():
+            review.thread.join(timeout=30)  # a keep whose RAW write is still on its thread
         if getattr(self, "hook", None) is not None:
             self.hook.close()
         super().close_recording()
@@ -97,6 +166,13 @@ class LoopRunner(Runner):
         self.key = ""
         return self.hook.select(now, policy, observation)
 
+    def loop_ending(self, reason):
+        """The control loop is ending. Memory only: the reason is latched for the recording's
+        status, exactly as the live runner latches it."""
+        hook = getattr(self, "hook", None)
+        if hook is not None:
+            hook.loop_ending(str(reason))
+
     def committed(self, result, arm, *, tick, arm_publish_stamp, arm_events=None):
         try:
             if self.hook and self.hook.pending is not None:
@@ -115,8 +191,20 @@ class LoopRunner(Runner):
             self.lock.release()
 
     def record_arm_events(self, events):
-        if getattr(self, "hook", None) is not None:
-            self.hook.record_arm_events(events)
+        hook = getattr(self, "hook", None)
+        if hook is not None:
+            hook.record_arm_events(events)
+            # Once the last recorded tick has its send report the recording stops for the operator's
+            # review, as in the live runner; nothing is written under the raw root before a keep.
+            if (
+                self.session is not None
+                and self.session.phase == "finished"
+                and self.review is None
+                and hook.archive_ready()
+            ):
+                self.review = dagger_review.RecordingReview(hook)
+                self.review.thread = threading.Thread(target=self.review.finalize, name="g7-dagger-review", daemon=True)
+                self.review.thread.start()
 
     def close(self):
         try:
@@ -214,7 +302,7 @@ class LoopRunner(Runner):
         try:
             run_pi05_real._run_control_loop(  # noqa: SLF001 - exercise the actual runner lifecycle
                 offline_dagger=self,
-                args=SimpleNamespace(max_control_steps=0, open_loop_horizon=50, prompt="offline G7 motor"),
+                args=SimpleNamespace(max_control_steps=0, open_loop_horizon=50, prompt=REHEARSAL_INSTRUCTION),
                 worker=SimpleNamespace(inflight=True, poll=lambda: None),
                 rtc_enabled=False,
                 chunk_buffer=chunk,

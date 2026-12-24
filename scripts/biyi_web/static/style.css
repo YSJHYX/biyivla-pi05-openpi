@@ -2024,3 +2024,24 @@ label,.model-content>.field>label,.model-content .field>label,.camera-config lab
     background-position: 27.9% 46.74%;
   }
 }
+
+/* The review of a finished takeover's recording: hidden until a recording waits for its operator. */
+#dagger-review{margin-top:10px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--panel-deep)}
+.review-title{margin:0 0 8px;font-weight:600;color:var(--text)}
+.review-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.review-frame{margin:0;min-width:0}
+.review-frame img{display:block;width:100%;border-radius:6px;border:1px solid var(--line);aspect-ratio:16/9;object-fit:contain;background:#000}
+.review-frame figcaption{margin-top:4px;font-size:11px;color:var(--muted);letter-spacing:.08em;text-transform:uppercase}
+.review-controls{display:flex;align-items:center;gap:8px;margin-top:10px}
+.review-controls input[type=range]{flex:1}
+.review-actions{margin-top:10px}
+
+/* The save location's editor and its in-page folder picker. */
+#dagger-data-dir-editor{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;align-items:center}
+#dagger-data-dir-editor input[type=text],#picker-newname{flex:1;min-width:240px;background:var(--panel-deep);border:1px solid var(--line);border-radius:6px;color:var(--text);padding:6px 8px;font-size:13px}
+#dagger-data-dir-picker{margin-top:8px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--panel-deep)}
+.picker-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
+.picker-label{font-size:11px;color:var(--muted);letter-spacing:.08em;text-transform:uppercase}
+.picker-path{color:var(--accent);font-size:12px;word-break:break-all}
+.picker-list{list-style:none;margin:0 0 8px;padding:0;max-height:180px;overflow:auto;display:flex;flex-direction:column;align-items:flex-start;gap:2px}
+#dagger-data-dir-warning{color:var(--danger);margin-left:6px}

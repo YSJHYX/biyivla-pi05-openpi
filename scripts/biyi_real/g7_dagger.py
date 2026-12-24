@@ -14,12 +14,16 @@ Boundaries, as in the offline rehearsal of this path:
 * the console reaches the runner over a private Unix socket with the rehearsal's
   token, ownership and sequence rules.
 
-Once a takeover has finished and the last arm send report is in, the recording is also
-written as a RAW v4 episode (``scripts/biyi_real/dagger_raw.py``) under ``<raw>/raw/``, the
-batch the data-engineering UI takes. The media drain and that write run in a background
-thread: the policy keeps running meanwhile, and no control tick and no stop waits for them.
-A takeover that did not finish, or whose media did not complete, is not archived: its
-``status.json`` says it is incomplete.
+Once a takeover has finished and the last arm send report is in, the recording stops for the
+operator's review (``scripts/biyi_real/dagger_review.py``): on a background thread its media is
+drained and the recording is loaded and validated the way its RAW write would load it -- and
+nothing is written under ``<raw>/raw/`` until the operator keeps it, through the runner's
+``keep`` request. ``discard`` marks the recording and leaves its files where they are. The
+policy keeps running meanwhile, and no control tick and no stop waits for either thread. A
+takeover that did not finish, or whose media did not complete, is not reviewable and never
+archived: its ``status.json`` says it is incomplete. A run that ends with a recording still
+waiting for its operator leaves it exactly there, unarchived, for the post-hoc write
+(``python -m scripts.biyi_real.dagger_raw <recording> --raw-root <that run>/episodes/raw``).
 
 Stopping. A console stop or emergency stop, a fault and the end of the run all leave the
 devices to the runner's cleanup (``run_pi05_real.main``), which stops them first and ends
@@ -52,8 +56,8 @@ from sg100_teleop.control.grasp_mode import PINCH_J2_TRAVEL_RAD
 from sg100_teleop.control.grasp_mode import GraspMode
 from sg100_teleop.robot.sg100_driver import SG100HardwareMap
 
+from scripts.biyi_real import dagger_review
 from scripts.biyi_real import grasp_mode_source as mode_sources
-from scripts.biyi_real import offline_dagger
 from scripts.biyi_real.offline_dagger import OfflineDagger
 
 PROTOCOL = "g7-dagger-live-v1"
@@ -395,8 +399,12 @@ class LiveDaggerRunner(Runner):
         self.refused = None
         self.socket = None
         self.closed = False
-        self.raw_episode, self.raw_error = None, None  # the archived RAW v4 episode, once written
+        self.raw_episode, self.raw_error = None, None  # the RAW v4 episode a keep wrote, once written
         self.archiving, self.archive_thread = False, None
+        # The finished takeover's recording, from its finalization to the operator's decision; a
+        # recording whose review never began (the last send report never arrived, the run ended
+        # first) is left unarchived where it was recorded.
+        self.review = None
         # The devices as the control loop last reported them, and when the arm sender last reported.
         self.interlock = "no device report yet"
         self.last_report_ns = time.monotonic_ns()
@@ -483,6 +491,7 @@ class LiveDaggerRunner(Runner):
             refused=self.refused,
             raw_episode=None if self.raw_episode is None else str(self.raw_episode),
             raw_error=self.raw_error,
+            review=None if self.review is None else self.review.snapshot(),
             interlock=self.unready(),
             # The grasp mode: what the source reads, and what was declared against it.
             grasp_mode={
@@ -697,6 +706,8 @@ class LiveDaggerRunner(Runner):
         if op in ("stop", "emergency-stop"):
             return self._latch_stop(op)
         with self.lock:
+            if op in ("keep", "discard"):
+                return self._decide(op, message)
             if op == "start" and self.state == "running" and self.session is None:
                 # Before anything of a takeover exists: a refusal names what is not ready.
                 reason = self.unready()
@@ -729,6 +740,7 @@ class LiveDaggerRunner(Runner):
                     self.refused = None
                     self.raw_episode, self.raw_error = None, None
                     self.archiving, self.archive_thread = False, None
+                    self.review = None
                 except Exception:
                     # Nothing was sent or recorded: the policy keeps its run, only the takeover is refused.
                     self.hook, self.session, self.owner, self.sequence = None, None, None, 0
@@ -746,66 +758,94 @@ class LiveDaggerRunner(Runner):
         self.key = ""
         return self.snapshot()
 
-    # What the console is told when the archive could not be started because the runner's lock stayed held.
+    # What the console is told when the recording was left without its review because the runner's
+    # lock stayed held by a console handler.
     LOCK_HELD = "the runner's lock stayed held by the console; the RAW episode was not written"
 
-    def _archive(self, wait_s=0.0):
-        """Write the finished takeover as a RAW v4 episode once nothing will be appended to it.
+    def _decide(self, op, message):
+        """The operator's keep or discard of the finished takeover's recording, with the ownership,
+        freshness and sequence rules of done / key / finish. One decision a recording: after it,
+        every further keep and discard is refused. A keep's RAW write runs on its own thread: no
+        control tick and no stop waits for it (``close`` gives it its bounded wait)."""
+        if not 0 <= time.monotonic_ns() - message.get("issued", 0) <= 100_000_000:
+            raise ValueError("expired IPC command")
+        if self.review is None:
+            raise ValueError("no recording is waiting for a decision")
+        if message.get("owner") != self.owner:
+            raise ValueError("session ownership required")
+        sequence = message.get("sequence")
+        if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence != self.sequence + 1:
+            raise ValueError("stale command")
+        if self.state != "running":
+            raise ValueError("runner safety latch is closed")
+        allowed = dagger_review.MAY_KEEP if op == "keep" else dagger_review.MAY_DISCARD
+        if self.review.state not in allowed:
+            raise ValueError(
+                f"the recording is {self.review.state}, not reviewable: "
+                f"{self.review.error or 'its decision is made or being made'}"
+            )
+        self.sequence = sequence
+        if op == "keep":
+            # The console sends the data dir of this keep -- the operator may have changed it while
+            # the client runs -- and the runner checks it for itself before anything is written.
+            reason = dagger_review.validate_data_dir(message.get("data_dir"))
+            if reason is not None:
+                raise ValueError(f"{dagger_review.DATA_DIR_MESSAGE}（{reason}）")
+            self.raw_error = None
+            self.archiving = True
+            review = self.review
+            data_dir = str(message["data_dir"])
 
-        The media drain and the compressed write run on their own thread: no control tick and no
-        stop waits for them. The thread first finalizes the recording, so a takeover whose media did
-        not complete is left saying so and gets no RAW episode.
+            def write():
+                review.keep(data_dir)
+                self.raw_episode = review.raw_episode
+                self.raw_error = review.error if review.state == dagger_review.KEEP_FAILED else None
+                self.archiving = False
 
-        The runner's lock is taken for an instant and never waited for on the control thread: a console
-        handler that holds it is not waited for here, so nothing a console request does under that lock
-        can hold up a tick or the stop a tick has to see. The archive is tried again on the next send
-        report, and once more by the cleanup (``end_recording``), which waits for the lock's bound there.
-        Returns ``"started"``, ``"already"`` (archiving or archived), ``"not_ready"`` or ``"lock_held"``.
+            self.archive_thread = threading.Thread(target=write, name="g7-dagger-raw", daemon=True)
+            self.archive_thread.start()
+        else:
+            self.review.discard()
+        return self.snapshot()
+
+    def _begin_review(self, wait_s=0.0):
+        """Stop the finished takeover's recording for the operator's review.
+
+        On its own thread the recording is finalized, loaded and validated the way its RAW write
+        would load it; nothing is written under the raw root until the operator keeps it. The
+        runner's lock is taken for an instant and never waited for on the control thread: a console
+        handler that holds it is not waited for here, so nothing a console request does under that
+        lock can hold up a tick or the stop a tick has to see. The review is tried once more by the
+        cleanup (``end_recording``), which waits for the lock's bound there.
+        Returns ``"started"``, ``"already"``, ``"not_ready"`` or ``"lock_held"``.
         """
         hook = self.hook
-        if hook is None or self.session is None or self.session.phase != "finished":
+        if hook is None or self.session is None or self.session.phase != "finished" or self.review is not None:
             return "not_ready"
         if not self.lock.acquire(blocking=True, timeout=wait_s):
             return "lock_held"
         try:
-            if self.archiving:
+            if self.review is not None:
                 return "already"
             if not hook.archive_ready():
-                return "not_ready"
-            self.archiving = True
+                return "not_ready"  # nothing was recorded, or the last tick's report is still missing
+            self.review = dagger_review.RecordingReview(hook)
         finally:
             self.lock.release()
-        if self.raw_error == self.LOCK_HELD:
-            self.raw_error = None  # the archive it spoke of is being written now
-        directory, raw_root = hook.directory, self.raw / "raw"
-
-        def write():
-            from scripts.biyi_real.dagger_raw import write_raw_episode
-
-            try:
-                media = hook.finalize(offline_dagger.MEDIA_DRAIN_TIMEOUT_S)
-                if media != "ok":
-                    raise ValueError(f"incomplete recording: {media}")
-                self.raw_episode = write_raw_episode(directory, raw_root)
-                hook.write_status(raw_episode=str(self.raw_episode))
-                print(f"[G7-DAGGER] RAW episode {self.raw_episode}", flush=True)
-            except Exception as exc:  # the policy keeps its run; the console reads why
-                self.raw_error = f"{type(exc).__name__}: {exc}"
-                print(f"[G7-DAGGER] RAW episode not written: {self.raw_error}", flush=True)
-
-        self.archive_thread = threading.Thread(target=write, name="g7-dagger-raw", daemon=True)
-        self.archive_thread.start()
+        self.review.thread = threading.Thread(target=self.review.finalize, name="g7-dagger-review", daemon=True)
+        self.review.thread.start()
         return "started"
 
     def end_recording(self):
         """Nothing is recorded any more. What it waits for is bounded: the recorder's writer, then the
-        archive on a thread of its own. Called once the devices were stopped. An unfinished
-        takeover is left as recorded, incomplete."""
+        review on a thread of its own. Called once the devices were stopped. An unfinished takeover
+        is left as recorded, incomplete; a finished one whose last send report never arrived begins
+        its review here, and is left unarchived for its operator either way."""
         hook = getattr(self, "hook", None)
         if hook is not None:
             hook.end()
             # Not the control thread: the runner's lock is waited for here, for its bound.
-            if self._archive(wait_s=RUNNER_LOCK_WAIT_S) == "lock_held":
+            if self._begin_review(wait_s=RUNNER_LOCK_WAIT_S) == "lock_held":
                 self.raw_error = self.raw_error or self.LOCK_HELD
                 print(f"[G7-DAGGER] RAW episode not written: {self.raw_error}", flush=True)
         super().close_recording()
@@ -996,16 +1036,18 @@ class LiveDaggerRunner(Runner):
         if events:
             self.last_report_ns = max(self.last_report_ns, *(int(event.sent_monotonic_ns) for event in events))
             if hook is not None:
-                self._archive()  # once the last recorded tick has its send report
+                self._begin_review()  # once the last recorded tick has its send report
 
     def console_stop(self, exc):
         """Whether ``exc`` ended the control loop because the console stopped or emergency-stopped it."""
         return isinstance(exc, RunnerStoppedError)
 
     def close(self):
-        """The run's cleanup, once the devices were stopped and released. The archive gets its
-        bounded wait here; then the console socket and the glove close. Nothing in it precedes a
-        device stop, and the whole of it runs under one bound (``_wrap_up_recording``)."""
+        """The run's cleanup, once the devices were stopped and released. A keep whose RAW write is
+        on its thread and a review still finalizing each get their bounded wait here; then the
+        console socket and the glove close. Nothing in it precedes a device stop, and the whole of
+        it runs under one bound (``_wrap_up_recording``). A recording the operator never decided is
+        left exactly where it was recorded, unarchived."""
         if self.closed:
             return
         self.closed = True
@@ -1020,9 +1062,16 @@ class LiveDaggerRunner(Runner):
                             f"the RAW archive did not finish within {ARCHIVE_TIMEOUT_S:g} s"
                         )
                         print(f"[G7-DAGGER] {self.raw_error}", flush=True)
-                else:
+                if self.review is not None and self.review.thread is not None:
+                    self.review.thread.join(timeout=ARCHIVE_TIMEOUT_S)
+                    if self.review.thread.is_alive():
+                        print(
+                            f"[G7-DAGGER] the recording's review did not finish within {ARCHIVE_TIMEOUT_S:g} s",
+                            flush=True,
+                        )
+                elif self.review is None:
                     # An unfinished takeover: bounded media drain, and the status says how it ended. A
-                    # finished one whose archive could not be started says that too.
+                    # finished one whose review could not be started says that too. Neither is archived.
                     if self.raw_error == self.LOCK_HELD:
                         reason = f"raw episode not written: {self.raw_error}"
                     else:

@@ -73,7 +73,96 @@ class Settings:
     dagger_mode: str | None = None
     policy_grasp_mode: str | None = None
     dagger_raw_dir: Path = REPO_ROOT / "data" / "g7_dagger"
+    dagger_data_dir: Path | None = None
     no_station_lock: bool = False
+
+
+# Where kept DAgger data lands, and what the operator may name as its folder. The default is the
+# expanded archive partition (ext4, mounted at boot with nofail); the simulated console keeps its
+# rehearsal RAW under the repository's ignored data/ so it never mixes with real keeps. A folder
+# the operator applies must be one of their own, never one of the system's, never this work tree.
+DAGGER_DATA_DIR_DEFAULT = Path("/mnt/archive/projects/biyivla_dagger")
+DAGGER_DATA_DIR_SIM_DEFAULT = REPO_ROOT / "data" / "g7_dagger_sim_data"
+DAGGER_DATA_DIR_MESSAGE = "请检查您输入的路径是否正确"
+DAGGER_DATA_DIR_MIN_FREE_BYTES = 20 * 1000**3
+DAGGER_DATA_DIR_SYSTEM = (
+    "/",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/boot",
+    "/boot/efi",
+    "/etc",
+    "/usr",
+    "/var",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/libexec",
+    "/opt",
+    "/srv",
+    "/root",
+    "/home",
+    "/tmp",
+    "/mnt",
+    "/media",
+    "/snap",
+)
+
+
+def dagger_data_dir_store(settings: Settings) -> Path:
+    """Where the page's last applied folder is remembered; the simulated console keeps its own."""
+    name = "dagger_data_dir.sim.json" if settings.dagger_sim_socket else "dagger_data_dir.json"
+    return REPO_ROOT / "data" / name
+
+
+def resolve_dagger_data_dir(settings: Settings) -> Path:
+    """The console's data dir: the --dagger-data-dir argument first; then what the page applied on
+    an earlier run, remembered in data/ (which git ignores); then the default of this mode."""
+    if settings.dagger_data_dir is not None:
+        return Path(settings.dagger_data_dir)
+    try:
+        value = json.loads(dagger_data_dir_store(settings).read_text()).get("data_dir")
+    except (OSError, ValueError):
+        value = None
+    if value:
+        return Path(str(value))
+    return DAGGER_DATA_DIR_SIM_DEFAULT if settings.dagger_sim_socket else DAGGER_DATA_DIR_DEFAULT
+
+
+def persist_dagger_data_dir(settings: Settings, path: Path) -> None:
+    store = dagger_data_dir_store(settings)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    temporary = store.with_name(store.name + ".tmp")
+    temporary.write_text(json.dumps({"data_dir": str(path)}, ensure_ascii=False) + "\n")
+    temporary.replace(store)
+
+
+def check_dagger_data_dir(path) -> str | None:
+    """What a folder the operator applies must satisfy; ``None`` when it does. The four checks the
+    runner repeats on the keep (absolute, existing, a directory, writable), plus two of the
+    console's own: not this repository's work tree, and not one of the system's own locations."""
+    if not path:
+        return "没有给出保存目录"
+    candidate = Path(str(path))
+    if not candidate.is_absolute():
+        return "不是绝对路径"
+    resolved = candidate.resolve()
+    if str(resolved) in DAGGER_DATA_DIR_SYSTEM:
+        return "不能使用系统位置"
+    if resolved.is_relative_to(REPO_ROOT.resolve()):
+        return "不能在代码仓库的工作树里"
+    if not candidate.exists():
+        return "目录不存在"
+    if not candidate.is_dir():
+        return "不是目录"
+    if not os.access(candidate, os.W_OK):
+        return "目录不可写"
+    return None
 
 
 def discover_checkpoints(root: Path, model_family: str = "pi05") -> list[dict]:
@@ -394,6 +483,27 @@ class ControlApp:
         # client and must not turn the console into the simulated one.
         self.mode = "live" if settings.dagger_live else "sim" if settings.dagger_sim_socket else "plain"
         self.dagger: DaggerClient | None = DaggerClient(settings.dagger_sim_socket) if self.mode == "sim" else None
+        # The takeover's review, as the last status reply carried it: the media directory the frame
+        # route serves from, and what the page is told when the client left with a recording still
+        # waiting for its operator. ``dagger_private_dir`` is the per-run directory this console
+        # made for the live client's recordings.
+        self.dagger_private_dir: Path | None = None
+        self.dagger_review_media: Path | None = None
+        self.dagger_review_last: dict | None = None
+        self.dagger_review_orphan: dict | None = None
+        # Where kept DAgger data lands: the argument, else what the page applied on an earlier run,
+        # else the default of this mode. A console with a takeover in it makes sure the folder is
+        # there; one without never touches the disk for it.
+        self.dagger_data_dir = resolve_dagger_data_dir(settings)
+        self._kept_logged: str | None = None
+        if settings.dagger_live or settings.dagger_sim_socket:
+            try:
+                created = not self.dagger_data_dir.exists()
+                self.dagger_data_dir.mkdir(parents=True, exist_ok=True)
+                if created:
+                    self.log("system", f"DAgger 数据保存目录已创建：{self.dagger_data_dir}")
+            except OSError as exc:
+                self.log("system", f"DAgger 数据保存目录暂不可用（{exc}）；保留数据前请先修改保存位置")
         self.robot.on_exit = self._robot_exited
         self.handoff = "idle"
         self.mutation_lock = threading.RLock()
@@ -442,9 +552,33 @@ class ControlApp:
         return "G7 手部接管未启用：控制台需以 --dagger-live 或 --dagger-sim-socket 启动"
 
     def _robot_exited(self) -> None:
-        """The robot client is gone, and with it its takeover runner: the reference goes with it."""
+        """The robot client is gone, and with it its takeover runner: the reference goes with it.
+        A recording still waiting for its operator is not archived and not lost: where it lies and
+        how it is written as a RAW episode after the fact is logged and told to the page."""
         if self.mode == "live":
+            self._note_orphan_review()
             self.dagger = None
+            self.dagger_review_media = None
+
+    def _note_orphan_review(self) -> None:
+        review = self.dagger_review_last
+        if review is None or review.get("decision") is not None:
+            self.dagger_review_orphan = None if review is None else self.dagger_review_orphan
+            return
+        recording = Path(review["media_dir"]).parent
+        raw_root = self.dagger_private_dir / "episodes" / "raw"
+        self.dagger_review_orphan = {
+            "recording": str(recording),
+            "raw_root": str(raw_root),
+            "command": f"python -m scripts.biyi_real.dagger_raw {recording} --raw-root {raw_root}",
+            "state": review.get("state"),
+            "frames": review.get("frames"),
+        }
+        self.log(
+            "system",
+            f"真机客户端已退出，仍有一条未处理的接管录制（{review.get('frames')} 帧，{review.get('state')}）："
+            f"{recording}。事后归档：{self.dagger_review_orphan['command']}",
+        )
 
     def _live_dagger(self):
         """The takeover client of the running robot client; none while no robot client runs.
@@ -458,11 +592,111 @@ class ControlApp:
     def dagger_snapshot(self):
         client = self.dagger if self.mode == "sim" else self._live_dagger()
         if client is None:
-            return {"available": False, "live_ready": False, "error": self._dagger_disabled_reason()}
+            view = {"available": False, "live_ready": False, "error": self._dagger_disabled_reason()}
+            if self.dagger_review_orphan is not None:
+                view["review_orphan"] = self.dagger_review_orphan
+            return self._with_data_dir(view)
         try:
-            return dict(client.request("status"), available=True)
+            view = dict(client.request("status"), available=True)
         except (OSError, ValueError) as exc:
-            return {"available": False, "live_ready": False, "error": self._dagger_unavailable(exc)}
+            return self._with_data_dir(
+                {"available": False, "live_ready": False, "error": self._dagger_unavailable(exc)}
+            )
+        # While a recording waits for its operator, the frame route may serve exactly its media
+        # directory -- the one the runner named -- and nothing else.
+        review = view.get("review")
+        if review is not None and review.get("decision") is None and review.get("media_dir"):
+            self.dagger_review_media = Path(review["media_dir"])
+            self.dagger_review_last = review
+        else:
+            self.dagger_review_media = None
+            if review is None or review.get("decision") is not None:
+                self.dagger_review_last = review
+        if (
+            review is not None
+            and review.get("decision") == "kept"
+            and review.get("raw_episode") not in (None, self._kept_logged)
+        ):
+            self._kept_logged = review.get("raw_episode")
+            self.log("system", f"DAgger 数据已保留：{self._kept_logged}")
+        return self._with_data_dir(view)
+
+    def _with_data_dir(self, view: dict) -> dict:
+        """What the page knows of the save location beside the runner's own reply: the folder, which
+        episode number the next keep takes in it, and how much room is left -- a warning word when
+        that is short, never a refusal."""
+        view["data_dir"] = str(self.dagger_data_dir)
+        view["data_dir_next_episode"] = self.dagger_next_episode_index()
+        free, warning = self.data_dir_free_space(self.dagger_data_dir)
+        view["data_dir_free_bytes"] = free
+        view["data_dir_warning"] = warning
+        return view
+
+    def dagger_next_episode_index(self) -> int:
+        try:
+            from sg100_teleop.data_collection.vla_raw_schema import scan_next_episode_index
+        except ImportError:
+            return 0
+        try:
+            return scan_next_episode_index(Path(self.dagger_data_dir) / "raw")
+        except OSError:
+            return 0
+
+    def data_dir_free_space(self, path: Path) -> tuple[int, str | None]:
+        try:
+            info = os.statvfs(path)
+        except OSError:
+            return 0, None
+        free = info.f_bavail * info.f_frsize
+        if free < DAGGER_DATA_DIR_MIN_FREE_BYTES:
+            return free, f"目标磁盘剩余空间不足 20 GB：当前剩余 {free / 1000**3:.1f} GB"
+        return free, None
+
+    def apply_dagger_data_dir(self, payload: dict) -> dict:
+        """The operator's folder for kept DAgger data: checked here, applied, and remembered for the
+        next start. Nothing is created on an apply -- a new folder is made in the picker -- and the
+        previous folder stands whenever a check fails. The runner checks the folder again on the
+        keep, so a folder broken mid-run refuses the keep, not the recording."""
+        reason = check_dagger_data_dir(payload.get("path"))
+        if reason is not None:
+            raise ValueError(f"{DAGGER_DATA_DIR_MESSAGE}（{reason}）")
+        path = Path(str(payload["path"]))
+        persist_dagger_data_dir(self.settings, path)
+        self.dagger_data_dir = path
+        free, warning = self.data_dir_free_space(path)
+        self.log("system", f"DAgger 数据保存位置已设为 {path}" + (f"；{warning}" if warning else ""))
+        return {"ok": True, "data_dir": str(path), "free_bytes": free, "warning": warning}
+
+    def browse_dagger_data_dir(self, path: str | None = None) -> dict:
+        """The picker's listing: the nearest existing ancestor of what was asked -- a folder typed
+        but not yet created starts at the closest one that is there -- and the subfolders under it,
+        names only. No file contents ever cross this boundary."""
+        candidate = Path(str(path)) if path and str(path).strip() else self.dagger_data_dir
+        current = candidate if candidate.is_absolute() else self.dagger_data_dir
+        while not current.exists() and current.parent != current:
+            current = current.parent
+        directories: list[str] = []
+        if current.is_dir():
+            try:
+                directories = sorted(entry.name for entry in current.iterdir() if entry.is_dir())
+            except OSError:
+                directories = []
+        parent = None if current.parent == current else str(current.parent)
+        return {"path": str(current), "parent": parent, "directories": directories}
+
+    def create_dagger_data_dir(self, payload: dict) -> dict:
+        """A new folder the picker makes, inside a parent that passed the same checks."""
+        parent, name = payload.get("parent"), str(payload.get("name") or "").strip()
+        reason = check_dagger_data_dir(parent)
+        if reason is not None:
+            raise ValueError(f"{DAGGER_DATA_DIR_MESSAGE}（{reason}）")
+        if not name or "/" in name or name in {".", ".."} or name.startswith("."):
+            raise ValueError(f"{DAGGER_DATA_DIR_MESSAGE}（文件夹名不合适）")
+        try:
+            (Path(parent) / name).mkdir()
+        except OSError as exc:
+            raise ValueError(f"{DAGGER_DATA_DIR_MESSAGE}（无法创建：{exc.strerror or exc}）") from None
+        return self.browse_dagger_data_dir(str(Path(parent) / name))
 
     def _dagger_unavailable(self, exc) -> str:
         # A live runner makes its socket while starting up and removes it when it exits.
@@ -726,6 +960,12 @@ class ControlApp:
         from scripts.biyi_web.dagger import DaggerClient
 
         self.dagger = DaggerClient(private / "runner.sock", live=True)
+        # A new client brings its own private directory; the review of a run before it has been
+        # decided, and the orphan note of a client that left one, are not this client's.
+        self.dagger_private_dir = private
+        self.dagger_review_media = None
+        self.dagger_review_last = None
+        self.dagger_review_orphan = None
         self.log("system", f"G7 手部接管已随真机客户端启用；录制目录 {private}")
         arguments = [
             "--g7-dagger",
@@ -855,15 +1095,23 @@ class ControlApp:
                     "evaluation", f"评估已保存：{saved['path']}；步骤成功率 {saved['record']['success_rate_percent']}%"
                 )
                 return saved
+            if route == "/api/dagger/data-dir":
+                return self.apply_dagger_data_dir(payload)
+            if route == "/api/dagger/data-dir/create":
+                return self.create_dagger_data_dir(payload)
             if route.startswith("/api/dagger/"):
                 if self.mode == "plain":
                     raise ValueError(self._dagger_disabled_reason())
                 op = route.removeprefix("/api/dagger/")
-                if op not in ("start", "done", "key", "finish"):
+                if op not in ("start", "done", "key", "finish", "keep", "discard"):
                     raise ValueError("未知 DAgger 操作")
                 client = self.dagger if self.mode == "sim" else self._live_dagger()
                 if client is None:
                     raise ValueError(self._dagger_disabled_reason())
+                if op == "keep":
+                    # Where this keep lands: the folder as the console has it now -- the operator
+                    # may have changed it while the client runs. The runner checks it for itself.
+                    payload = dict(payload, data_dir=str(self.dagger_data_dir))
                 try:
                     return client.request(op, payload)
                 except OSError as exc:
@@ -1067,6 +1315,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                         "Content-Disposition": f'attachment; filename="{snapshot.name}"',
                     },
                 )
+            elif path == "/api/dagger/data-dir/browse":
+                self._json(app.browse_dagger_data_dir(parse_qs(parsed.query).get("path", [None])[0]))
+            elif path.startswith("/api/dagger/review/"):
+                self._dagger_review_frame(path)
             elif path.startswith("/api/cameras/raw/"):
                 key = path.rsplit("/", 1)[-1]
                 before = parse_qs(parsed.query).get("before_ns", [None])[0]
@@ -1105,6 +1357,46 @@ class RequestHandler(BaseHTTPRequestHandler):
             pass
         except (ValueError, OSError, RuntimeError, ImportError) as exc:
             self._json({"error": str(exc)}, 400)
+
+    REVIEW_FRAME_MAX_BYTES = 12_000_000  # a recorded JPEG frame; far above one, far below a video
+    REVIEW_ROLES = ("head", "right_wrist")
+
+    def _dagger_review_frame(self, path: str) -> None:
+        """One recorded frame of the takeover under review: ``<role>/<index>.jpg`` inside the media
+        directory the runner named in its last status reply, and inside nothing else. The index is
+        the frame's own number in the recording (``%06d.jpg`` as the media writer wrote it), the
+        role is one of the two recorded cameras, the way may not leave that directory, no part of
+        it may be a symlink, and the file may not be enormous. A live console serves only the
+        private directory it made for the client now running."""
+        app = self.server.app
+        role, _, name = path.removeprefix("/api/dagger/review/").strip("/").partition("/")
+        if role not in self.REVIEW_ROLES or not name.endswith(".jpg"):
+            raise ValueError("无效的审查媒体路径")
+        digits = name.removesuffix(".jpg")
+        if not digits.isdigit() or not 0 <= int(digits) <= 999_999:
+            raise ValueError("无效的审查媒体序号")
+        root = app.dagger_review_media
+        if root is None:
+            raise FileNotFoundError("没有待审查的接管录制")
+        root, index = Path(root), int(digits)
+        if app.mode == "live":
+            private = app.dagger_private_dir
+            if private is None or not root.resolve().is_relative_to(Path(private).resolve()):
+                raise ValueError("审查目录不在本次真机客户端的录制目录内")
+        relative = Path(role) / "rgb" / f"{index:06d}.jpg"
+        target = root / relative
+        if not target.resolve().is_relative_to(root.resolve()):
+            raise ValueError("无效的审查媒体路径")
+        inside = root.resolve()
+        for part in relative.parts:
+            inside = inside / part
+            if inside.is_symlink():
+                raise ValueError("无效的审查媒体路径")
+        if not target.is_file():
+            raise FileNotFoundError("该帧不存在")
+        if target.stat().st_size > self.REVIEW_FRAME_MAX_BYTES:
+            raise ValueError("该帧超出大小限制")
+        self._send(target.read_bytes(), "image/jpeg")
 
     def _frame_headers(self, frame, serial) -> dict:
         """A frame's identity as headers. The first two are the original ones. What a G7 takeover
@@ -1223,6 +1515,13 @@ def main() -> None:
         "所以它不是可信读数：没有可信读数、也没有 --dagger-mode 时接管以它起始，并如实记为未经可信读数确认",
     )
     parser.add_argument("--dagger-raw-dir", type=Path, default=Settings.dagger_raw_dir, help="接管录制目录")
+    parser.add_argument(
+        "--dagger-data-dir",
+        type=Path,
+        default=None,
+        help="DAgger 数据保留到的文件夹（默认 /mnt/archive/projects/biyivla_dagger；模拟控制台默认 "
+        "<仓库>/data/g7_dagger_sim_data；不带本参数时沿用页面上次应用的目录，记录在 data/ 下，本参数优先）",
+    )
     parser.add_argument(
         "--no-station-lock",
         action="store_true",
