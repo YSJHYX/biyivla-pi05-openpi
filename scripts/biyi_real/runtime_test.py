@@ -8,6 +8,7 @@ import pytest
 
 from scripts.biyi_real import run_pi05_real
 from scripts.biyi_real import runtime
+from scripts.biyi_real.run_pi05_real import _device_health
 from scripts.biyi_real.run_pi05_real import _enable_streaming
 
 ENABLE_NS = 12_000_000_000
@@ -24,8 +25,10 @@ def startup(monkeypatch):
     return devices, feedback
 
 
-def test_enable_publishes_measured_hold_before_sender_can_run(startup):
+@pytest.mark.parametrize("age_ns", [0, 200_000_000])
+def test_enable_publishes_measured_hold_before_sender_can_run(startup, age_ns):
     devices, feedback = startup
+    feedback.received_monotonic_ns -= age_ns
     _enable_streaming(devices.arm, devices.hand, None)
 
     target = devices.arm.send_joint_target.call_args.args[0]
@@ -43,7 +46,7 @@ def test_enable_publishes_measured_hold_before_sender_can_run(startup):
     ("field", "value", "reason"),
     [
         ("valid", False, "feedback invalid"),
-        ("received_monotonic_ns", ENABLE_NS - run_pi05_real.ARM_FEEDBACK_MAX_AGE_NS - 1, "feedback stale"),
+        ("received_monotonic_ns", ENABLE_NS - 200_000_001, "feedback stale"),
         ("received_monotonic_ns", ENABLE_NS + 1, "feedback stale"),
         ("q_rad", np.full(6, np.nan), "feedback not finite"),
         ("q_rad", np.zeros(5), "feedback not finite"),
@@ -67,6 +70,27 @@ def test_enable_never_falls_back_to_startup_pose_without_feedback(startup):
     with pytest.raises(RuntimeError, match="feedback invalid"):
         _enable_streaming(devices.arm, devices.hand, None)
     assert devices.mock_calls == [call.arm.joint_state()]
+
+
+@pytest.mark.parametrize("cached", [True, False])
+@pytest.mark.parametrize(
+    ("age_ns", "accepted"),
+    [(-1, False), (136_600_000, True), (200_000_000, True), (200_000_001, False), (5_000_000_000, False)],
+)
+def test_device_health_checks_original_arm_sample_within_200_ms(startup, age_ns, accepted, cached):
+    devices, feedback = startup
+    devices.arm.enabled = True
+    devices.arm.offline_simulation = False
+    # A newer sample in the backend cannot make a stale observation valid.
+    recorded = SimpleNamespace(**vars(feedback)) if cached else feedback
+    recorded.received_monotonic_ns -= age_ns
+    options = {"arm_feedback": recorded} if cached else {}
+    health = _device_health(devices.arm, SimpleNamespace(offline_simulation=True), lambda: ENABLE_NS, **options)
+    assert health["healthy"] is accepted
+    assert health["arm"]["feedback_received_ns"] == recorded.received_monotonic_ns
+    assert devices.arm.joint_state.call_count == (0 if cached else 1)
+    if not accepted:
+        assert health["reason"] == "arm: RM65 feedback stale"
 
 
 @pytest.mark.parametrize("report_delay_ns", [None, 30_000_000])

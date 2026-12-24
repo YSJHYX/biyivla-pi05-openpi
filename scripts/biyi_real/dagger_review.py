@@ -25,10 +25,9 @@ States, in the order a recording passes through them:
   small record of what it was stays behind as ``<run>/discarded/<id>.json``. Nothing was written
   under the data dir.
 
-A recording is decided once: after ``kept`` or ``discarded`` every further keep or discard is
-refused. The runner owns the locking and the threads; a state is written by the one thread whose
-turn it is (the review thread, the keep thread, or the request the operator made) and read by
-status requests, like the runner's own ``raw_episode`` before it.
+A recording is decided once. The runner owns the recorder, the decision and the status seen by
+the console. Its coordinator threads wait for the recorder and the child processes off the
+control loop. Only the children parse recordings, build arrays, validate and write RAW episodes.
 """
 
 from __future__ import annotations
@@ -39,8 +38,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
+import threading
 
-from scripts.biyi_real import dagger_raw
+import sg100_teleop
+
+from scripts.biyi_real.offline_dagger import MEDIA_DRAIN_TIMEOUT_S
+from scripts.biyi_real.offline_dagger import RECORDING_DRAIN_TIMEOUT_S
 
 FINALIZING = "finalizing"
 REVIEW = "review"
@@ -62,6 +67,37 @@ INSTRUCTION_MAX = 100
 # The operator-facing message of a data dir that does not pass its checks; the specific reason
 # follows in parentheses.
 DATA_DIR_MESSAGE = "请检查您输入的路径是否正确"
+# The runner waits for each job only after device shutdown. Review also drains both writers.
+ARCHIVE_TIMEOUT_S = 120.0
+REVIEW_TIMEOUT_S = ARCHIVE_TIMEOUT_S - RECORDING_DRAIN_TIMEOUT_S - MEDIA_DRAIN_TIMEOUT_S
+
+
+def _run_worker(directory, *, raw_root=None):
+    """Pass paths to a fresh interpreter. No recorder, camera, socket or SDK object crosses over."""
+    command = [sys.executable, "-B", "-m", "scripts.biyi_real.dagger_review_worker", str(Path(directory).absolute())]
+    if raw_root is not None:
+        command.extend(["--raw-root", str(raw_root.absolute())])
+    # The client selects --avp-root through sys.path, which a new interpreter does not inherit.
+    env = os.environ.copy()
+    avp_root = str(Path(sg100_teleop.__file__).resolve().parents[1])
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (avp_root, env.get("PYTHONPATH"))))
+    env.update(OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", OMP_NUM_THREADS="1")
+    result = subprocess.run(
+        command,
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        # The dashboard sends Ctrl-C to the robot's whole process group. Let an accepted
+        # keep finish under its own timeout while the client stops the devices.
+        start_new_session=True,
+        capture_output=True,
+        timeout=REVIEW_TIMEOUT_S if raw_root is None else ARCHIVE_TIMEOUT_S,
+        check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.decode(errors="replace").strip().splitlines()
+        raise RuntimeError(f"recording worker exited {result.returncode}: {detail[-1] if detail else 'no error text'}")
+    return json.loads(result.stdout)
 
 
 def validate_data_dir(path):
@@ -93,40 +129,34 @@ class RecordingReview:
         self.decision = None  # ``"kept"`` or ``"discarded"``, once the operator decided
         self.raw_episode = None  # the RAW episode a keep wrote, under the data dir of that keep
         self.data_dir = None  # the keep's data dir, as the request named it
-        self.thread = None  # the review's own finalize thread, while it runs
+        self.thread = None
+
+    def start(self):
+        """Schedule the recorder drain and process supervision without blocking a control tick."""
+        self.thread = threading.Thread(target=self.finalize, name="g7-dagger-drain", daemon=True)
+        self.thread.start()
 
     def finalize(self):
-        """Make the recording reviewable, on the runner's review thread: end it, drain its media
-        within the recording's own bound, then load and validate it exactly the way
-        ``write_raw_episode`` would. Read-only: nothing is written anywhere but the recording's own
-        ``status.json``. The episode index is a placeholder here -- which index the keep takes is
-        decided by the data dir it is written to -- and the validation reads none of it."""
+        """Close local writers and commit status.json before starting the read-only review."""
         hook = self.hook
         try:
             media = hook.finalize()
             if media != "ok":
                 raise ValueError(f"incomplete recording: {media}")
-            manifest, rows = dagger_raw.load_recording(hook.directory)
-            self.facts = facts(manifest, hook.status(), rows, hook.directory)
-            arrays = dagger_raw.build_arrays(hook.directory, manifest, rows, 0)
-            report = dagger_raw.validate_episode(
-                arrays,
-                media_root=Path(hook.directory) / "media",
-                writer_drop_count=0,
-                writer_error_count=0,
-                telemetry_sequence_gap_count=0,
-            )
-            if report.errors:
-                raise ValueError("; ".join(report.errors))
+            result = _run_worker(hook.directory)
+            self.facts = result["facts"]
+            if "error" in result:
+                raise ValueError(result["error"])
+            count = self.facts["frames"]
             self.state, self.error = REVIEW, None
-            print(f"[G7-DAGGER] recording ready for review ({len(rows)} rows)", flush=True)
+            print(f"[G7-DAGGER] recording ready for review ({count} rows)", flush=True)
         except Exception as exc:  # the recording stays on disk; the operator reads why it cannot be kept
             self.state, self.error = UNKEEPABLE, short(f"{type(exc).__name__}: {exc}")
             print(f"[G7-DAGGER] recording cannot be kept: {self.error}", flush=True)
 
     def keep(self, data_dir):
-        """Write the recording as the next RAW episode under ``<data_dir>/raw``, on the runner's
-        keep thread. The write is the production one (``write_raw_episode``): the same validation,
+        """Write the recording as the next RAW episode under ``<data_dir>/raw`` in a child
+        process. The write is the production one (``write_raw_episode``): the same validation,
         the same identity, the numbering continued from what that folder already holds. On a
         failure the recording is undecided again and may be kept once more or discarded. After a
         success the recording's own copy of the media is deleted -- the RAW carries the same
@@ -135,7 +165,11 @@ class RecordingReview:
         self.data_dir = str(data_dir)
         raw_root = Path(data_dir) / "raw"
         try:
-            self.raw_episode = dagger_raw.write_raw_episode(self.hook.directory, raw_root)
+            result = _run_worker(self.hook.directory, raw_root=raw_root)
+            episode = Path(result["raw_episode"])
+            if episode.parent != raw_root.absolute() or not episode.is_file():
+                raise RuntimeError(f"recording worker returned an invalid RAW path: {episode}")
+            self.raw_episode = episode
             self.hook.write_status(decision="kept", raw_episode=str(self.raw_episode))
             self.state, self.error, self.decision = KEPT, None, "kept"
             print(f"[G7-DAGGER] RAW episode {self.raw_episode}", flush=True)

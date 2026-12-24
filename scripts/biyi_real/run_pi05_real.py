@@ -46,8 +46,8 @@ REAL_STARTUP_ARM_SPEED_PERCENT = 25
 # Grasp mode keys of the G7 session; g7_dagger checks them against the session's own table.
 DAGGER_MODE_KEYS = ("1", "2", "3", "5", "6")
 CLOSURE_SOURCES = ("index_flexion", "aperture")
-# How old the RM65 measurement a takeover acts on may be, by its own receive time.
-ARM_FEEDBACK_MAX_AGE_NS = 100_000_000
+# The RM65 enable check, each observed sample and the sender's feedback watchdog share this limit.
+ARM_FEEDBACK_MAX_AGE_NS = 200_000_000
 # One bound over the whole recording wrap-up of the cleanup, after the devices were stopped and
 # released. It covers the recorder's writer, the RAW archive and the media drain, each of which has
 # a smaller bound of its own; a wrap-up that has not ended by then is left as it is.
@@ -830,7 +830,7 @@ def _execute_control_loop(
             inflight_rtc = (
                 None
                 if not keep or not rtc_enabled
-                else {"prefix_rows": int(len(prefix)), "inference_delay": int(predicted_delay)}
+                else {"prefix_rows": len(prefix), "inference_delay": int(predicted_delay)}
             )
             print(
                 "[POLICY] request",
@@ -1186,7 +1186,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             qdot_max_rad_s=0.5,
             qddot_max_rad_s2=2.0,
             target_timeout_s=0.150,
-            feedback_timeout_s=0.200,
+            feedback_timeout_s=ARM_FEEDBACK_MAX_AGE_NS / 1e9,
             gross_follow_error_rad=np.deg2rad(20.0),
             arm_not_moving_stop=False,
             on_event=arm_event,

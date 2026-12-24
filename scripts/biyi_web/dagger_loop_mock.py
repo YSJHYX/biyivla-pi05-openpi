@@ -92,7 +92,7 @@ class LoopRunner(Runner):
 
     def _decide(self, op, message):
         """The operator's keep or discard, with the ownership, freshness and sequence rules of the
-        runner's other session commands. A keep's RAW write runs on its own thread; the rehearsal's
+        runner's other session commands. A keep's RAW write runs in its own process; the rehearsal's
         RAW is marked synthetic, exactly as its recording is."""
         if not 0 <= time.monotonic_ns() - message.get("issued", 0) <= 100_000_000:
             raise ValueError("expired IPC command")
@@ -132,7 +132,7 @@ class LoopRunner(Runner):
     def close_recording(self):
         review = getattr(self, "review", None)
         if review is not None and review.thread is not None and review.thread.is_alive():
-            review.thread.join(timeout=30)  # a keep whose RAW write is still on its thread
+            review.thread.join(timeout=30)
         if getattr(self, "hook", None) is not None:
             self.hook.close()
         super().close_recording()
@@ -203,8 +203,7 @@ class LoopRunner(Runner):
                 and hook.archive_ready()
             ):
                 self.review = dagger_review.RecordingReview(hook)
-                self.review.thread = threading.Thread(target=self.review.finalize, name="g7-dagger-review", daemon=True)
-                self.review.thread.start()
+                self.review.start()
 
     def close(self):
         try:

@@ -15,12 +15,10 @@ Boundaries, as in the offline rehearsal of this path:
   token, ownership and sequence rules.
 
 Once a takeover has finished and the last arm send report is in, the recording stops for the
-operator's review (``scripts/biyi_real/dagger_review.py``): on a background thread its media is
-drained and the recording is loaded and validated the way its RAW write would load it -- and
-nothing is written under ``<raw>/raw/`` until the operator keeps it, through the runner's
-``keep`` request. ``discard`` marks the recording and leaves its files where they are. The
-policy keeps running meanwhile, and no control tick and no stop waits for either thread. A
-takeover that did not finish, or whose media did not complete, is not reviewable and never
+operator's review (``scripts/biyi_real/dagger_review.py``). After the local writers drain, a
+separate process loads and validates the recording. Only the operator's ``keep`` request writes
+RAW, also in a separate process. The policy keeps running meanwhile, and no control tick or
+device stop waits for either job. An unfinished takeover or incomplete recording is never
 archived: its ``status.json`` says it is incomplete. A run that ends with a recording still
 waiting for its operator leaves it exactly there, unarchived, for the post-hoc write
 (``python -m scripts.biyi_real.dagger_raw <recording> --raw-root <that run>/episodes/raw``).
@@ -58,6 +56,7 @@ from sg100_teleop.robot.sg100_driver import SG100HardwareMap
 
 from scripts.biyi_real import dagger_review
 from scripts.biyi_real import grasp_mode_source as mode_sources
+from scripts.biyi_real.dagger_review import ARCHIVE_TIMEOUT_S
 from scripts.biyi_real.offline_dagger import OfflineDagger
 
 PROTOCOL = "g7-dagger-live-v1"
@@ -70,8 +69,6 @@ SEND_REPORT_MAX_AGE_NS = 200_000_000
 # that stays under it (a recorder readiness probe on a disk that hangs) must not hold the loop, and
 # with the loop the end of the run and the devices' stop.
 RUNNER_LOCK_WAIT_S = 1.0
-# After the devices were stopped, the run's cleanup waits this long for the archive, no longer.
-ARCHIVE_TIMEOUT_S = 120.0
 FEEDBACK_MAX_AGE_NS = 100_000_000  # the session's own bound on the arm feedback it acts on
 HAND_MAP = SG100HardwareMap()
 INDEX_J2 = HAND_MAP.software_joint_order.index("index_j2")  # the joint every mode's closure drives
@@ -772,7 +769,7 @@ class LiveDaggerRunner(Runner):
     def _decide(self, op, message):
         """The operator's keep or discard of the finished takeover's recording, with the ownership,
         freshness and sequence rules of done / key / finish. One decision a recording: after it,
-        every further keep and discard is refused. A keep's RAW write runs on its own thread: no
+        every further keep and discard is refused. A keep's RAW write runs in another process: no
         control tick and no stop waits for it (``close`` gives it its bounded wait)."""
         if not 0 <= time.monotonic_ns() - message.get("issued", 0) <= 100_000_000:
             raise ValueError("expired IPC command")
@@ -801,6 +798,7 @@ class LiveDaggerRunner(Runner):
             self.raw_error = None
             self.archiving = True
             review = self.review
+            review.state = dagger_review.ARCHIVING
             data_dir = str(message["data_dir"])
 
             def write():
@@ -818,8 +816,8 @@ class LiveDaggerRunner(Runner):
     def _begin_review(self, wait_s=0.0):
         """Stop the finished takeover's recording for the operator's review.
 
-        On its own thread the recording is finalized, loaded and validated the way its RAW write
-        would load it; nothing is written under the raw root until the operator keeps it. The
+        The recorder drains off the control thread before a child reads and validates its files.
+        Nothing is written under the raw root until the operator keeps it. The
         runner's lock is taken for an instant and never waited for on the control thread: a console
         handler that holds it is not waited for here, so nothing a console request does under that
         lock can hold up a tick or the stop a tick has to see. The review is tried once more by the
@@ -839,13 +837,12 @@ class LiveDaggerRunner(Runner):
             self.review = dagger_review.RecordingReview(hook)
         finally:
             self.lock.release()
-        self.review.thread = threading.Thread(target=self.review.finalize, name="g7-dagger-review", daemon=True)
-        self.review.thread.start()
+        self.review.start()
         return "started"
 
     def end_recording(self):
         """Nothing is recorded any more. What it waits for is bounded: the recorder's writer, then the
-        review on a thread of its own. Called once the devices were stopped. An unfinished takeover
+        review process. Called once the devices were stopped. An unfinished takeover
         is left as recorded, incomplete; a finished one whose last send report never arrived begins
         its review here, and is left unarchived for its operator either way."""
         hook = getattr(self, "hook", None)
@@ -1052,7 +1049,7 @@ class LiveDaggerRunner(Runner):
 
     def close(self):
         """The run's cleanup, once the devices were stopped and released. A keep whose RAW write is
-        on its thread and a review still finalizing each get their bounded wait here; then the
+        in progress and a review still finalizing each get their bounded wait here; then the
         console socket and the glove close. Nothing in it precedes a device stop, and the whole of
         it runs under one bound (``_wrap_up_recording``). A recording the operator never decided is
         left exactly where it was recorded, unarchived."""

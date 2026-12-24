@@ -27,9 +27,9 @@ Lifecycle, in the order a run ends:
   that has not finished by then is stuck and the recording stays incomplete;
 * ``finalize()`` is both plus ``status.json``, which says whether the recording is complete.
 
-A takeover that finished normally runs ``finalize()`` in the runner's archive thread, off the
-control thread. An unfinished one is finalized by the cleanup, after the devices were stopped.
-Only a complete recording is written as a RAW episode.
+A finished takeover drains the local writers off the control thread, before the review process
+reads the recording. An unfinished one is finalized by the cleanup, after the devices were
+stopped. Only a complete recording is written as a RAW episode.
 """
 
 import json
@@ -789,8 +789,7 @@ class OfflineDagger:
             time.sleep(0.01)
         if media.error_count or media.drop_count or media.written_ticks != expected:
             self.media_status = (
-                f"media: {media.written_ticks} frames written, {media.drop_count} dropped, "
-                f"{media.error_count} failed"
+                f"media: {media.written_ticks} frames written, {media.drop_count} dropped, {media.error_count} failed"
             )
             print(f"[G7-DAGGER] {self.media_status}", flush=True)
             return self.media_status

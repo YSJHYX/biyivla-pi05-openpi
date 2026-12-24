@@ -3,7 +3,7 @@
 The DAgger hook records a takeover as ``frames.jsonl``, ``arm_commands.jsonl`` and RGB media.
 The data-engineering UI takes batches of AVP RAW v4 episodes only, and so does the AVP curator
 that keeps ``expert_action_mask``; this writes that episode from a finished hook recording. The
-live runner does it in a background thread, because the control loop keeps running afterwards.
+live runner does it in a separate process while the control loop keeps running.
 
 The pi0.5 loop has no AVP telemetry publisher, so the episode is filled from what it recorded:
 
@@ -356,8 +356,7 @@ def build_arrays(directory, manifest, rows, episode_index):
                 "policy desired absolute joint position command before backend safety limiting"
             ),
             "robot_effective_qcmd_semantics": np.asarray(
-                "final accepted backend command after safety/limiting/allowlist; "
-                "SG100 hand uses SDK user-angle radians"
+                "final accepted backend command after safety/limiting/allowlist; SG100 hand uses SDK user-angle radians"
             ),
             "robot_qcmd_hand_domain": np.asarray(HAND_ACTION_DOMAIN),
             "robot_qpos_semantics": np.asarray(QPOS_SEMANTICS),
