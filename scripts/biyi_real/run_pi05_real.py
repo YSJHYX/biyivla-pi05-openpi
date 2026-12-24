@@ -401,14 +401,14 @@ def _part(problems, **fields):
     return dict(fields, ok=all(problems.values()), failed=[name for name, stands in problems.items() if not stands])
 
 
-def _arm_health(backend, clock, state=_NOT_READ):
+def _arm_health(backend, clock, state=_NOT_READ, *, before_enable=False):
     """The RM65 as its checks found it.
 
     ``state`` is the sample the tick's observation was built from when the caller has it: the health
     is then that of the very sample the policy was shown, and its own receive time is its age. Without
     it the backend's cache is read here, once.
     """
-    if getattr(backend, "offline_simulation", False):
+    if not before_enable and getattr(backend, "offline_simulation", False):
         return {"ok": True, "failed": [], "simulated": True, "feedback_received_ns": None}
     if state is _NOT_READ:
         state = backend.joint_state() if backend is not None else None
@@ -425,13 +425,15 @@ def _arm_health(backend, clock, state=_NOT_READ):
         finite = False
     age = None if received is None else now_ns - int(received)
     controller_error = getattr(state, "controller_error", None) if state is not None else None
+    enabled = getattr(backend, "enabled", None)
+    enable_check = {"RM65 already enabled": enabled is False} if before_enable else {"RM65 not enabled": bool(enabled)}
     return _part(
         {
             "RM65 feedback invalid": state is not None and bool(getattr(state, "valid", False)),
             "RM65 feedback not finite 6D": finite,
             "RM65 feedback stale": age is not None and 0 <= age <= ARM_FEEDBACK_MAX_AGE_NS,
             "RM65 controller error": controller_error == 0,
-            "RM65 not enabled": bool(getattr(backend, "enabled", False)),
+            **enable_check,
             "RM65 sender thread down": getattr(backend, "sender_alive", False) is True,
         },
         simulated=False,
@@ -439,6 +441,22 @@ def _arm_health(backend, clock, state=_NOT_READ):
         feedback_age_ns=age,
         controller_error=controller_error,
     )
+
+
+def _enable_streaming(arm_backend, hand_backend, dagger) -> None:
+    """Prime the 100 Hz sender after operator confirmation, before either device is enabled."""
+    feedback = arm_backend.joint_state()
+    health = _arm_health(arm_backend, time.monotonic_ns, feedback, before_enable=True)
+    if not health["ok"]:
+        raise RuntimeError(f"RM65 enable refused: {', '.join(health['failed'])}")
+
+    # The sender can run before the 30 Hz loop finishes its first camera read. Hold the
+    # measured pose in the target buffer. Policy tick IDs start at 0, including for DAgger.
+    arm_backend.send_joint_target(np.asarray(feedback.q_rad, dtype=np.float64).copy(), command_bundle_id=-1)
+    hand_backend.set_enabled(True)
+    if dagger is not None:
+        dagger.start_arm_watchdog()
+    arm_backend.set_enabled(True)
 
 
 def _hand_health(backend, clock, feedback=_NOT_READ):
@@ -1291,9 +1309,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "已完成相机、推理、初始位姿和 SG100 anchor。"
             "按 Enter 执行 AVP-SG100 的 A-enable, 开始 30 Hz 真机动作; Ctrl-C 停止:"
         )
-        # Same enable order as the AVP-SG100 A-key path.
-        hand_backend.set_enabled(True)
-        arm_backend.set_enabled(True)
+        _enable_streaming(arm_backend, hand_backend, dagger)
         print(f"[REAL] ARMED; {metadata.get('model_family', 'pi05')} now owns RM65 + SG100 command authority")
 
         way = (

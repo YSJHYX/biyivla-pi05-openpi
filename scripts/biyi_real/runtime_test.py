@@ -1,10 +1,113 @@
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+from unittest.mock import call
 
 import numpy as np
 import pytest
 
 from scripts.biyi_real import run_pi05_real
 from scripts.biyi_real import runtime
+from scripts.biyi_real.run_pi05_real import _enable_streaming
+
+ENABLE_NS = 12_000_000_000
+
+
+@pytest.fixture
+def startup(monkeypatch):
+    monkeypatch.setattr(run_pi05_real, "time", SimpleNamespace(monotonic_ns=lambda: ENABLE_NS))
+    feedback = SimpleNamespace(valid=True, q_rad=np.arange(6) / 10, received_monotonic_ns=ENABLE_NS, controller_error=0)
+    devices = Mock()
+    devices.arm.enabled = False
+    devices.arm.sender_alive = True
+    devices.arm.joint_state.return_value = feedback
+    return devices, feedback
+
+
+def test_enable_publishes_measured_hold_before_sender_can_run(startup):
+    devices, feedback = startup
+    _enable_streaming(devices.arm, devices.hand, None)
+
+    target = devices.arm.send_joint_target.call_args.args[0]
+    np.testing.assert_array_equal(target, feedback.q_rad)
+    assert not np.shares_memory(target, feedback.q_rad)
+    assert devices.mock_calls == [
+        call.arm.joint_state(),
+        call.arm.send_joint_target(target, command_bundle_id=-1),
+        call.hand.set_enabled(True),
+        call.arm.set_enabled(True),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("valid", False, "feedback invalid"),
+        ("received_monotonic_ns", ENABLE_NS - run_pi05_real.ARM_FEEDBACK_MAX_AGE_NS - 1, "feedback stale"),
+        ("received_monotonic_ns", ENABLE_NS + 1, "feedback stale"),
+        ("q_rad", np.full(6, np.nan), "feedback not finite"),
+        ("q_rad", np.zeros(5), "feedback not finite"),
+        ("controller_error", 1, "controller error"),
+        ("sender_alive", False, "sender thread down"),
+        ("enabled", True, "already enabled"),
+    ],
+)
+def test_enable_refuses_unhealthy_arm_before_publishing(startup, field, value, reason):
+    devices, feedback = startup
+    setattr(devices.arm if field in {"enabled", "sender_alive"} else feedback, field, value)
+
+    with pytest.raises(RuntimeError, match=reason):
+        _enable_streaming(devices.arm, devices.hand, devices.dagger)
+    assert devices.mock_calls == [call.arm.joint_state()]
+
+
+def test_enable_never_falls_back_to_startup_pose_without_feedback(startup):
+    devices, _ = startup
+    devices.arm.joint_state.return_value = None
+    with pytest.raises(RuntimeError, match="feedback invalid"):
+        _enable_streaming(devices.arm, devices.hand, None)
+    assert devices.mock_calls == [call.arm.joint_state()]
+
+
+@pytest.mark.parametrize("report_delay_ns", [None, 30_000_000])
+def test_g7_sender_timeout_starts_at_enable_and_tracks_actual_sends(startup, tmp_path, monkeypatch, report_delay_ns):
+    pytest.importorskip("sg100_teleop")
+    from scripts.biyi_real import g7_dagger
+
+    devices, feedback = startup
+    now = 0
+    monkeypatch.setattr(g7_dagger, "time", SimpleNamespace(monotonic_ns=lambda: now))
+    runner = g7_dagger.LiveDaggerRunner(
+        tmp_path,
+        source=SimpleNamespace(poll=lambda: None),
+        controller=object(),
+        home_arm=feedback.q_rad,
+        hand_sdk_user=np.zeros(11),
+        sdk_user_range_rad=None,
+        mode="5",
+    )
+    # A slow inference and operator wait elapse with the arm disabled.
+    now = ENABLE_NS
+    _enable_streaming(devices.arm, devices.hand, runner)
+    policy = np.zeros(17)
+    observation = {
+        "state": policy,
+        "_offline_device_health": {"healthy": True, "arm": {"feedback_received_ns": now}},
+    }
+    ack = SimpleNamespace(effective_checkpoint_qcmd_rad=policy[6:])
+    assert runner.last_report_ns is None
+    assert runner.select(now, policy, observation) is policy
+    runner.committed(ack, policy[:6], tick=0, arm_publish_stamp=now)
+    if report_delay_ns is not None:
+        now += report_delay_ns
+        runner.record_arm_events([SimpleNamespace(sent_monotonic_ns=now)])
+        assert runner.last_report_ns == now
+
+    now += g7_dagger.SEND_REPORT_MAX_AGE_NS
+    assert runner.select(now, policy, observation) is policy
+    runner.committed(ack, policy[:6], tick=1, arm_publish_stamp=now)
+    with pytest.raises(RuntimeError, match="arm sender silent"):
+        runner.select(now + 1, policy, observation)
 
 
 def make_chunk(offset: float = 0.0) -> np.ndarray:

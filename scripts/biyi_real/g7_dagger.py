@@ -407,8 +407,15 @@ class LiveDaggerRunner(Runner):
         self.review = None
         # The devices as the control loop last reported them, and when the arm sender last reported.
         self.interlock = "no device report yet"
-        self.last_report_ns = time.monotonic_ns()
+        self._arm_stream_start_ns = None
+        self.last_report_ns = None
         self.loop_end = None  # why the control loop ended, as the loop said (memory only)
+
+    def start_arm_watchdog(self):
+        """Start the first-report timeout at enable, after inference and operator confirmation."""
+        if self._arm_stream_start_ns is not None:
+            raise RuntimeError("arm sender watchdog already started")
+        self._arm_stream_start_ns = time.monotonic_ns()
 
     def glove_status(self):
         # A status request may arrive before the glove has produced anything; it must never fail.
@@ -907,7 +914,8 @@ class LiveDaggerRunner(Runner):
             # goes on as if the policy alone were still safe to run.
             if not health["healthy"]:
                 raise RuntimeError(f"device interlock: {health['reason']}")
-            if now - self.last_report_ns > SEND_REPORT_MAX_AGE_NS:
+            since = self.last_report_ns if self.last_report_ns is not None else self._arm_stream_start_ns
+            if since is None or now - since > SEND_REPORT_MAX_AGE_NS:
                 raise RuntimeError("arm sender silent: no send report")
             if not self.session:
                 self._ingest_glove(now)
@@ -1034,7 +1042,7 @@ class LiveDaggerRunner(Runner):
             # Raises when a report is of another command than this loop published.
             hook.record_arm_events(events)
         if events:
-            self.last_report_ns = max(self.last_report_ns, *(int(event.sent_monotonic_ns) for event in events))
+            self.last_report_ns = max(self.last_report_ns or 0, *(int(event.sent_monotonic_ns) for event in events))
             if hook is not None:
                 self._begin_review()  # once the last recorded tick has its send report
 
