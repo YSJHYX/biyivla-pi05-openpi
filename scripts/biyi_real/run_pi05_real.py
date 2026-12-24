@@ -153,10 +153,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Stop after N 30 Hz ticks; 0 runs until Ctrl-C",
     )
     parser.add_argument(
+        "--station-lock",
+        action="store_true",
+        help="Take the station motion interlock for this run (the station owner's explicit choice: "
+        "another sender, a reboot and a released hand are then checked before motion)",
+    )
+    parser.add_argument(
         "--no-station-lock",
         action="store_true",
-        help="Run without the station motion interlock (the station owner's choice: nothing then "
-        "checks for another sender, a reboot or a released hand)",
+        help="Accepted and ignored: the motion interlock is off by default; keep older start " "commands working",
     )
     # Live G7 hand takeover. Described here so that parsing never needs the AVP-SG100 package;
     # scripts/biyi_real/g7_dagger.py, loaded only when --g7-dagger is given, checks them.
@@ -1069,13 +1074,27 @@ def main(argv: Sequence[str] | None = None) -> None:
     # The named AVP-SG100 checkout comes first: the G7 argument checks import from it.
     _bootstrap_import_paths(args.avp_root)
     _validate_args(args)
-    if args.no_station_lock:
-        from sg100_teleop.control.station_authority import waive_station_lock
-
-        waive_station_lock()
+    # The motion interlock is off by default: this run checks nothing about another sender, a
+    # reboot or a released hand. --station-lock is the station owner's explicit choice to take it;
+    # --no-station-lock is accepted and ignored so older start commands keep working.
+    if args.station_lock:
         print(
-            "[STATION] motion interlock waived by --no-station-lock: nothing checks for another "
-            "sender, a reboot or a released hand in this run",
+            "[STATION] motion interlock on (--station-lock): another sender, a reboot and a "
+            "released hand are checked before motion in this run",
+            flush=True,
+        )
+    else:
+        # The waiver needs the AVP package; a pure-inference environment that never installed it
+        # has no interlock and no driver that would take one, so there is nothing to waive.
+        try:
+            from sg100_teleop.control.station_authority import waive_station_lock
+
+            waive_station_lock()
+        except ImportError:
+            pass
+        print(
+            "[STATION] motion interlock off (default): nothing checks for another sender, a "
+            "reboot or a released hand in this run; pass --station-lock to require it",
             flush=True,
         )
     if args.g7_dagger and args.hand_hold:
@@ -1109,9 +1128,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.camera_url:
             print("[WEB-CONTROL] emergency_ready", flush=True)
         deps = _load_runtime_dependencies(args.avp_root)
-        from sg100_teleop.control.station_authority import require_motion
+        if args.station_lock:
+            from sg100_teleop.control.station_authority import require_motion
 
-        authority = require_motion("inference")
+            authority = require_motion("inference")
         client_class = deps["WebsocketClientPolicy"]
         worker = runtime.AsyncPolicyWorker(lambda: client_class(args.server_host, args.server_port))
         worker.start()

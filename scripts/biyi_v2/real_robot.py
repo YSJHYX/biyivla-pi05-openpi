@@ -36,9 +36,18 @@ def _close_arm(arm):
 def open_real_robot(args, *, dependencies=None):
     if dependencies is None:
         legacy._bootstrap_import_paths(args.avp_root)  # noqa: SLF001 -- reuse the existing startup boundary
-        from sg100_teleop.control.station_authority import require_motion
+        from sg100_teleop.control import station_authority
 
-        require_motion("inference")
+        if getattr(args, "station_lock", False):
+            station_authority.require_motion("inference")
+        else:
+            # The motion interlock is off by default; --station-lock is the owner's explicit choice.
+            station_authority.waive_station_lock()
+            print(
+                "[STATION] motion interlock off (default): nothing checks for another sender, a "
+                "reboot or a released hand in this run; pass --station-lock to require it",
+                flush=True,
+            )
         dependencies = legacy._load_runtime_dependencies(args.avp_root)  # noqa: SLF001
     with ExitStack() as stack:
         camera_class = dependencies["RealSenseCamera"]

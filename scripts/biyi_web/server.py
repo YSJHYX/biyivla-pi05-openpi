@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -74,7 +75,7 @@ class Settings:
     policy_grasp_mode: str | None = None
     dagger_raw_dir: Path = REPO_ROOT / "data" / "g7_dagger"
     dagger_data_dir: Path | None = None
-    no_station_lock: bool = False
+    station_lock: bool = False
 
 
 # Where kept DAgger data lands, and what the operator may name as its folder. The default is the
@@ -491,6 +492,7 @@ class ControlApp:
         self.dagger_review_media: Path | None = None
         self.dagger_review_last: dict | None = None
         self.dagger_review_orphan: dict | None = None
+        self.dagger_delete_episodes_on_stop = False
         # Where kept DAgger data lands: the argument, else what the page applied on an earlier run,
         # else the default of this mode. A console with a takeover in it makes sure the folder is
         # there; one without never touches the disk for it.
@@ -556,9 +558,23 @@ class ControlApp:
         A recording still waiting for its operator is not archived and not lost: where it lies and
         how it is written as a RAW episode after the fact is logged and told to the page."""
         if self.mode == "live":
+            self._delete_episodes_confirmed_on_stop()
             self._note_orphan_review()
             self.dagger = None
             self.dagger_review_media = None
+
+    def _delete_episodes_confirmed_on_stop(self) -> None:
+        """The page's stop was confirmed while a takeover was still recording: this run's episodes
+        go with the client. A directory that will not go is logged and left, never an error."""
+        if not self.dagger_delete_episodes_on_stop or not self.dagger_private_dir:
+            return
+        episodes = self.dagger_private_dir / "episodes"
+        try:
+            shutil.rmtree(episodes)
+            self.log("system", f"已按页面确认删除本次运行的接管录制：{episodes}")
+        except OSError as exc:
+            self.log("system", f"本次运行的接管录制删除失败（保留原样）：{exc}")
+        self.dagger_delete_episodes_on_stop = False
 
     def _note_orphan_review(self) -> None:
         review = self.dagger_review_last
@@ -930,8 +946,8 @@ class ControlApp:
             ]
             if self.settings.dagger_live:
                 command += self._dagger_arguments(dagger_mode)
-            if self.settings.no_station_lock:
-                command.append("--no-station-lock")
+            if self.settings.station_lock:
+                command.append("--station-lock")
             try:
                 self.robot.start(command, config, self.environment())
             except BaseException:
@@ -966,6 +982,7 @@ class ControlApp:
         self.dagger_review_media = None
         self.dagger_review_last = None
         self.dagger_review_orphan = None
+        self.dagger_delete_episodes_on_stop = False
         self.log("system", f"G7 手部接管已随真机客户端启用；录制目录 {private}")
         arguments = [
             "--g7-dagger",
@@ -1122,6 +1139,8 @@ class ControlApp:
                 client = self._live_dagger()
                 if route == "/api/robot/stop":
                     # The runner latches and ends its loop; the client's cleanup then stops the devices.
+                    if payload.get("delete_episode"):
+                        self.dagger_delete_episodes_on_stop = True
                     if client is not None:
                         with contextlib.suppress(OSError, ValueError):
                             client.request("stop")
@@ -1523,9 +1542,14 @@ def main() -> None:
         "<仓库>/data/g7_dagger_sim_data；不带本参数时沿用页面上次应用的目录，记录在 data/ 下，本参数优先）",
     )
     parser.add_argument(
+        "--station-lock",
+        action="store_true",
+        help="真机客户端取工位运动锁（工位负责人的显式选择：此后检查是否有其他发送方、是否重启、手是否已停）",
+    )
+    parser.add_argument(
         "--no-station-lock",
         action="store_true",
-        help="真机客户端不取工位运动锁（工位负责人的选择：此后不再检查是否有其他发送方、是否重启、手是否已停）",
+        help="接受并忽略：工位运动锁默认已关闭；保留此参数让旧的启动命令继续可用",
     )
     parser.add_argument("--evaluation-dir", type=Path, default=Settings.evaluation_dir)
     parser.add_argument("--g05-root", type=Path, default=REPO_ROOT.parent / "TestVLA")
@@ -1557,7 +1581,9 @@ def main() -> None:
         parser.error("指尖距离标定需要 0 <= active < neutral，单位毫米")
     if (args.closure_evidence is not None or args.dagger_mode is not None) and not args.dagger_live:
         parser.error("--closure-evidence 和 --dagger-mode 只随 --dagger-live 使用")
-    app = ControlApp(Settings(**vars(args)))
+    arguments = vars(args)
+    arguments.pop("no_station_lock", None)  # accepted and ignored: the interlock is off by default
+    app = ControlApp(Settings(**arguments))
     server = ControlServer((args.host, args.port), app)
     # RemoteCamera must use the actual port, including during port=0 tests.
     app.settings.port = server.server_port

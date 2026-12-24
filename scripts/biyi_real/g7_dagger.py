@@ -48,6 +48,7 @@ from types import SimpleNamespace
 import numpy as np
 from sg100_teleop.control.g7_intervention import MODE_KEYS
 from sg100_teleop.control.g7_intervention import Feedback
+from sg100_teleop.control.g7_intervention import OfflineIntervention
 from sg100_teleop.control.g7_web_sim import Handler
 from sg100_teleop.control.g7_web_sim import Runner
 from sg100_teleop.control.grasp_mode import PINCH_J2_TRAVEL_RAD
@@ -106,6 +107,31 @@ CLOSURE_EVIDENCE_CHECKS_OF = {
 #   * From the existing calibration contract, used unchanged: the shipped AVP calibration file
 #     (neutral_deg 14.97, active_deg 66.26) and the production conditioner (median window 5, latch
 #     0.85 engage / 0.40 release, deadband 0.02).
+# How many control ticks a takeover's first tick may keep failing on a moment's condition before
+# it is refused: up to 15 (about 0.5 s at 30 Hz), with the policy's own 17D going out meanwhile.
+FIRST_FRAME_TRANSIENT_RETRIES = 15
+# The first-tick conditions a moment fixes, matched on the text the session or the hook raises
+# (they raise RuntimeError with no better type information): a camera frame a little too old or
+# too far from its partner, and -- with the glove near the motor, invalid frames come and go --
+# anything the glove input reports as "G7 unavailable:" (no new frame, age, an invalid frame such
+# as G7_STALE / G7_DISCONTINUITY / G7_OFFLINE), plus feedback that has not arrived in time.
+TRANSIENT_FIRST_FRAME_REASONS = (
+    ("stale or unstamped camera frames", " ms old"),
+    ("stale or unstamped camera frames", " ms apart"),
+    ("G7 unavailable:", None),
+    ("unsafe or stale state", None),
+)
+
+
+def transient_first_frame_reason(exc):
+    """The reason text when a first-tick failure is one that a moment fixes; None otherwise."""
+    text = str(exc)
+    for prefix, marker in TRANSIENT_FIRST_FRAME_REASONS:
+        if text.startswith(prefix) and (marker is None or marker in text):
+            return text
+    return None
+
+
 CLOSURE_EVIDENCE_MIN_SPEARMAN = 0.95
 CLOSURE_EVIDENCE_END = 0.02  # the closure at an end of its travel
 CLOSURE_EVIDENCE_DWELL = 0.05  # p05 at most this far from the open end, p95 at least this far from the closed one
@@ -298,16 +324,23 @@ def build_glove(args, *, timeout_s=0.1):
     from sg100_teleop.calibration.io import load_calibration
     from sg100_teleop.control.joint_command_filter import JointCommandFilter
     from sg100_teleop.retargeting.sg100_retargeter import DEFAULT_SEMANTICS_PATH
-    from sg100_teleop.retargeting.sg100_retargeter import SG100Retargeter
     from sg100_teleop.run_hand_teleop import DEFAULT_CALIBRATION
     from sg100_teleop.run_hand_teleop import DirectHandController
     from sg100_teleop.tracking.avp_adapter import AVPHandAdapter
     from sg100_teleop.tracking.g7_pinch_closure import ApertureClosureController
     from sg100_teleop.tracking.g7_pinch_closure import G7PinchClosure
     from sg100_teleop.tracking.g7_source import G7HandSource
+    from sg100_teleop.tracking.hand_source import create_hand_retargeter
 
     adapter = AVPHandAdapter(load_calibration(args.closure_calibration or DEFAULT_CALIBRATION))
-    retargeter = SG100Retargeter(DEFAULT_SEMANTICS_PATH)
+    # One retargeter definition with AVP's G7 hand teleop, which this takeover shares: the G7
+    # input's own joint semantics (thumb_j2 reversed; index_j1 / little_j1 fixed at 0), not the
+    # plain AVP mapping the raw semantics file would give.
+    retargeter = create_hand_retargeter(SimpleNamespace(semantics=DEFAULT_SEMANTICS_PATH, hand_source="g7"))
+    print(
+        "[G7-DAGGER] glove retargeter: input_source=g7 reverse_base_joints=['thumb_j2'] " "fixed=index_j1,little_j1",
+        flush=True,
+    )
     source = G7HandSource(
         args.glove_sdk_dir,
         args.glove_port,
@@ -394,6 +427,8 @@ class LiveDaggerRunner(Runner):
         self.loop_lock = False
         self.at_home = False
         self.refused = None
+        self.refusals = 0  # how often a takeover was refused, this client process so far
+        self.first_frame_failures = 0  # transient first-tick failures since the start was accepted
         self.socket = None
         self.closed = False
         self.raw_episode, self.raw_error = None, None  # the RAW v4 episode a keep wrote, once written
@@ -493,6 +528,11 @@ class LiveDaggerRunner(Runner):
             glove=glove,
             hand_closure=float(self.feedback.effective_hand[INDEX_J2] / PINCH_J2_TRAVEL_RAD),
             refused=self.refused,
+            refusals=self.refusals,
+            sequence=self.sequence,
+            home_gap_rad=None
+            if self.session is None
+            else float(np.max(np.abs(self.feedback.state[:6] - self.session.home))),
             raw_episode=None if self.raw_episode is None else str(self.raw_episode),
             raw_error=self.raw_error,
             review=None if self.review is None else self.review.snapshot(),
@@ -528,7 +568,6 @@ class LiveDaggerRunner(Runner):
             self.session
             and self.session.phase != "finished"
             and self.hook
-            and self.hook.rows
             and not self.hook.write_error
             and self.state == "running"
             and not self.done.is_set()
@@ -716,40 +755,47 @@ class LiveDaggerRunner(Runner):
                 # Before anything of a takeover exists: a refusal names what is not ready.
                 reason = self.unready()
                 if reason is not None:
+                    self.refusals += 1
                     self.refused = f"takeover refused: {reason}"
                     raise ValueError(self.refused)
             result = super().request(message)
-            if message.get("op") == "start" and self.limits is not None:
-                self.session.limits = self.limits  # the range the backend accepts, in canonical radians
             if message.get("op") == "start":
                 try:
                     # Readiness and session activation occur under the same lock.
-                    self.reading()  # the decision the takeover starts on, kept with the recording
-                    # The takeover starts in the mode that was decided for it, never in the one the
-                    # takeover before it ended in: the session takes the morphology of the feedback's
-                    # mode on its first tick.
-                    self.feedback.mode = self.mode_decision.mode
-                    self.hook = OfflineDagger(
-                        self.session,
-                        lambda now: self.feedback,
-                        self.episode,
-                        live=True,
-                        sdk_user_range_rad=self.sdk_user_range_rad,
-                        language_instruction=self.language_instruction,
-                        dataset_hz=self.dataset_hz,
-                        mode_source=self.mode_record(),
-                        allow_simulated_sources=self.allow_simulated_sources,
-                        hand_slew_rad_s=self.hand_slew_rad_s,
-                    )
+                    self._activate_takeover()
                     self.refused = None
                     self.raw_episode, self.raw_error = None, None
                     self.archiving, self.archive_thread = False, None
                     self.review = None
+                    self.first_frame_failures = 0
                 except Exception:
                     # Nothing was sent or recorded: the policy keeps its run, only the takeover is refused.
                     self.hook, self.session, self.owner, self.sequence = None, None, None, 0
                     raise
             return result
+
+    def _activate_takeover(self):
+        """The takeover's session and hook, fresh. Called under the lock, from the start request and
+        again when a first-tick failure on the session's own side needs a rebuild. The takeover
+        starts in the mode that was decided for it, never in the one the takeover before it ended
+        in: the session takes the morphology of the feedback's mode on its first tick."""
+        self.reading()  # the decision the takeover starts on, kept with the recording
+        self.session = OfflineIntervention(self.source, self.controller, self.home)
+        if self.limits is not None:
+            self.session.limits = self.limits  # the range the backend accepts, in canonical radians
+        self.feedback.mode = self.mode_decision.mode
+        self.hook = OfflineDagger(
+            self.session,
+            lambda now: self.feedback,
+            self.episode,
+            live=True,
+            sdk_user_range_rad=self.sdk_user_range_rad,
+            language_instruction=self.language_instruction,
+            dataset_hz=self.dataset_hz,
+            mode_source=self.mode_record(),
+            allow_simulated_sources=self.allow_simulated_sources,
+            hand_slew_rad_s=self.hand_slew_rad_s,
+        )
 
     def _latch_stop(self, op):
         """A console stop or emergency stop: latched in memory, nothing else.
@@ -930,10 +976,24 @@ class LiveDaggerRunner(Runner):
                 # What is wrong with the takeover itself, and only that, may still be refused.
                 return self.hook.select(now, policy, observation)
             except Exception as exc:
-                if "applied_stamp" not in self.session.takeover:
-                    # Nothing of the takeover was applied: only the takeover is refused.
-                    return self._refuse(exc, policy)
-                raise
+                if "applied_stamp" in self.session.takeover:
+                    raise  # after the first applied tick the same error faults the whole run
+                transient = transient_first_frame_reason(exc)
+                if transient is None or self.first_frame_failures >= FIRST_FRAME_TRANSIENT_RETRIES:
+                    # Not a moment's condition, or the retry window is over: refused, with the
+                    # last reason the takeover gave.
+                    return self._refuse(transient or exc, policy)
+                # A moment's condition: this tick still sends the policy's own 17D -- nothing is
+                # recorded and no takeover command goes out -- and the takeover is retried on the
+                # next tick, within the window.
+                self.first_frame_failures += 1
+                if self.session.phase == "fault":
+                    # The session raised, so it cannot be continued: rebuild it and its hook. The
+                    # owner, the sequence and the episode path stay; the rebuild runs inside the
+                    # control thread's lock, and this one tick may take longer for it.
+                    self._discard_unstarted_hook()
+                    self._activate_takeover()
+                return policy
         except RunnerStoppedError:
             self.loop_lock = False
             self.lock.release()
@@ -948,12 +1008,24 @@ class LiveDaggerRunner(Runner):
 
     def _refuse(self, exc, policy):
         """The takeover was refused before anything of it was applied: nothing of it was sent or
-        recorded, so the policy keeps its run. The console reads why in ``refused``."""
+        recorded, so the policy keeps its run. The console reads why in ``refused`` and how often
+        in ``refusals``. The hook's media writer and its empty recording directory go with it, so
+        a refused takeover leaves nothing behind."""
+        self.refusals += 1
         self.refused = str(exc)
         print(f"[G7-DAGGER] takeover refused: {self.refused}", flush=True)
-        self.hook.end()  # nothing was recorded; this never waits
-        self.hook, self.session, self.owner, self.sequence = None, None, None, 0
+        self._discard_unstarted_hook()
+        self.session, self.owner, self.sequence = None, None, 0
         return policy
+
+    def _discard_unstarted_hook(self):
+        """End a hook that never applied anything and remove what it had made ready: its media
+        writer and the empty recording directory go, so nothing is left on disk."""
+        hook, self.hook = self.hook, None
+        if hook is not None:
+            hook.end()  # nothing was recorded; this never waits
+            if not hook.rows:
+                hook.discard_unstarted()
 
     def committed(self, result, arm, *, tick, arm_publish_stamp, arm_events=None):
         try:
@@ -1006,13 +1078,7 @@ class LiveDaggerRunner(Runner):
 
     def _finish_recording(self, now, *, manual):
         # Called under the tick lock after the final command acknowledgement.
-        if (
-            self.session.phase == "finished"
-            or not self.hook.rows
-            or self.done.is_set()
-            or self.state != "running"
-            or self.hook.write_error
-        ):
+        if self.session.phase == "finished" or self.done.is_set() or self.state != "running" or self.hook.write_error:
             return
         evidence = self.finish_evidence(now)
         if evidence["physical_state"] == mode_sources.POSTURE_STATE_FAULT:
@@ -1032,6 +1098,11 @@ class LiveDaggerRunner(Runner):
         self.session.phase = "finished"
         self.hook.finish_confirmation = evidence
         self.hook.finish()  # the arm sidecar stays open for the last report
+        if not self.hook.rows:
+            # A takeover that recorded nothing produces no recording: its media writer and empty
+            # directory go now (the review will never see it), while the hook object stays for the
+            # finished-session branch of ``select`` to keep holding the hand.
+            self.hook.discard_unstarted()
 
     def record_arm_events(self, events):
         hook = getattr(self, "hook", None)

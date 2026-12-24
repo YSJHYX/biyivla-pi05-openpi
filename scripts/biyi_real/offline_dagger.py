@@ -735,12 +735,23 @@ class OfflineDagger:
             return acceptance
         return None  # no row of this tick came out of the correction: there is no acceptance to report
 
-    def _discard_unstarted(self):
+    def discard_unstarted(self):
         """No correction was ever recorded: nothing is a recording, and what was made ready for one
-        goes, so that no recording exists before the first correction."""
+        goes, so that no recording exists before the first correction. A writer that will not end,
+        or a directory that will not go, is printed and left: the takeover is over either way."""
+        if self.rows:
+            raise RuntimeError("a recording with rows is not an unstarted one")
         media, self.media = self.media, None
-        media.close()  # nothing was queued
-        shutil.rmtree(self.directory)
+        if media is not None:
+            try:
+                media.close()  # nothing was queued
+            except RuntimeError as exc:
+                print(f"[G7-DAGGER] the empty recording's media writer did not end: {exc}", flush=True)
+        if self.directory.is_dir():  # a zero-frame finish cleans first; the exit path finds it gone
+            try:
+                shutil.rmtree(self.directory)
+            except OSError as exc:
+                print(f"[G7-DAGGER] the empty recording directory stays: {exc}", flush=True)
 
     def finish(self):
         """Rows are complete. Memory only: the writer closes the frames file once it has written the
@@ -918,8 +929,8 @@ class OfflineDagger:
             return self.media_status
         self.finalized = True
         self.end()
-        if not self.rows and self.media is not None:
-            self._discard_unstarted()
+        if not self.rows:
+            self.discard_unstarted()
             return None
         media = self.drain_media(timeout_s)
         self.write_status(reason)

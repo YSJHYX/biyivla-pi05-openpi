@@ -247,7 +247,8 @@ function render() {
   const dgActive = online && dg?.available && dg?.state === "running";
   $("dagger-start").disabled = !dgActive || !dg.can_start || pending.has("dagger-start");
   $("dagger-done").disabled = !dgActive || !daggerOwner || dg.phase !== "correcting";
-  $("dagger-focus").disabled = !dgActive || !daggerOwner || !["armed", "correcting", "returning"].includes(dg.phase);
+  $("dagger-focus").disabled = !dgActive || !daggerOwner;
+  $("dagger-focus").textContent = daggerKeyboard ? "停用手型数字键" : "启用手型数字键";
   $("dagger-finish").disabled = !dgActive || !daggerOwner || !dg.can_finish || pending.has("dagger-start");
   const number = (value, digits = 2) => (value == null || Number.isNaN(Number(value)) ? "—" : Number(value).toFixed(digits));
   // The takeover's starting mode, where it comes from and whether a trusted reading stands behind it.
@@ -256,24 +257,14 @@ function render() {
     : grasp.policy ? `接管起始模式 ${grasp.policy}（${grasp.trusted ? "可信读数" : "操作者配置，未经可信读数确认"}）。`
     : `接管起始模式：未配置，接管不会开始（${grasp.reason}）。`;
   const review = dg?.available ? dg.review : null;
-  $("dagger-status").textContent = dg?.available
-    ? (dg.simulation === false
-      ? `实物 · ${dg.phase === "idle" && dg.refused ? `上次接管被拒：${dg.refused}。` : ""}手套闭合量 ${number(dg.glove?.closure)}（指尖 ${number(dg.glove?.aperture_mm, 1)} mm）· 手爪闭合量 ${number(dg.hand_closure)} · ${dg.phase} · 模式 ${dg.mode} · 录制 ${dg.rows} 帧。按 A 接管，首次有效纠正开录。接管前让手套闭合量接近手爪闭合量；模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指。点击“任务完成”，臂归位后启用数字键并按 2，确认后自动结束。也可点“手动结束 DAgger 录制”正常结束。${graspText}`
-      : `离线模拟 · ${dg.phase} · 实际模式 ${dg.mode} · 臂由策略控制 · 录制 ${dg.rows} 帧。模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指；4 为脚本源，G7 接管不适用。点击“任务完成”，臂归位后启用数字键并按 2，确认后自动结束。也可点“手动结束 DAgger 录制”正常结束。`)
-    : (dg?.review_orphan
-      ? `上次运行有一条未处理的接管录制（${dg.review_orphan.frames ?? "?"} 帧，未归档）。事后归档：${dg.review_orphan.command}`
-      : dg?.error || "G7 手部接管未启用");
-  if (dg?.phase === "finished" && dg.simulation === false) {
-    const outcome = review?.decision === "kept"
-      ? `已保留 · 已保存到 ${review.raw_episode || ""}`
-      : review?.decision === "discarded" ? `已丢弃 · ${dg.rows} 帧`
-      : review?.state === "archiving" ? "正在归档…"
-      : review?.state === "keep_failed" ? `归档失败：${review.reason || "请查看日志"}`
-      : review ? `等待审查 · ${dg.rows} 帧`
-      : (dg.raw_error ? `归档失败：${dg.raw_error}` : dg.raw_episode ? "已保留" : "正在归档");
-    $("dagger-status").textContent = `${dg.finish?.trigger === "manual" ? "手动" : "自动"}结束录制 · ${outcome}`;
-  }
+  $("dagger-status").textContent = daggerStatus(dg, review, graspText);
   renderReview(dg, review);
+  // Once the takeover has ended the digit keys are disarmed again: a key sent afterwards would
+  // only buy a misleading "正在切换手型" reply from the runner.
+  if (dg?.available && (dg.phase === "finished" || dg.phase === "idle")) {
+    daggerKeyboard = false;
+    $("dagger-focus").textContent = "启用手型数字键";
+  }
   // The save location, shown while a takeover runner exists; the review block names which episode
   // number the next keep takes there.
   $("dagger-data-dir").hidden = !(online && dg?.available && dg.data_dir);
@@ -511,6 +502,14 @@ async function refreshState() {
   try {
     state = await api("/api/state");
     modelSpecs = state.models || modelSpecs;
+    const dgNow = state.dagger;
+    if (dgNow?.available && dgNow.owner && daggerOwner !== dgNow.owner) {
+      // After a page refresh the runner's owner and sequence come back with the snapshot, so
+      // "任务完成" / "手动结束" and the number keys keep working.
+      daggerOwner = dgNow.owner;
+      daggerSequence = dgNow.sequence ?? 0;
+      daggerKeyboard = daggerKeyboard || (dgNow.phase !== "finished" && dgNow.phase !== "idle");
+    }
     const runningFamily = state.model.config.model_family || "pi05";
     if (active(state.model) && runningFamily !== selectedFamily) {
       checkpointChoices[selectedFamily] = $("checkpoint").value;
@@ -587,7 +586,25 @@ $("robot-handoff").addEventListener("click", () => {
   if (window.confirm("停止发送并关闭推理入口？真机交接需要独立的停稳和释放验据。"))
     mutate("robot-handoff", "/api/robot/handoff", {}, "交权已开始");
 });
-async function daggerCommand(op, key) {
+function daggerErrorText(message) {
+  const dg = state?.dagger;
+  if (/policy has not returned to initial position/.test(message)) {
+    const gap = dg?.home_gap_rad;
+    const degrees = gap != null ? `（还差 ${(gap * 180 / Math.PI).toFixed(1)}°）` : "";
+    return `机械臂还没回到初始位置${degrees}：回位后再按 2，或点“手动结束 DAgger 录制”`;
+  }
+  if (/mode transition or session is not ready/.test(message)) return "正在切换手型，等切换完成后再按";
+  if (/previous command not applied/.test(message)) return "上一个按键还没处理完，请慢一点";
+  if (/stale command|session ownership required|expired IPC command/.test(message)) {
+    return "接管通道的状态已更新，请刷新页面后再试";
+  }
+  if (/runner safety latch is closed/.test(message)) return "接管已经结束或运行已停止";
+  if (/takeover refused:/.test(message)) return `接管没有启动：${message.replace(/^.*?takeover refused:\s*/, "")}`;
+  if (/camera writer failed|recording could not be written/.test(message)) return "录制出错，请查看客户端日志";
+  return message;
+}
+
+async function daggerCommand(op, key, retried = false) {
   if (pending.has("dagger-start")) return;
   pending.add("dagger-start");
   render();
@@ -599,7 +616,16 @@ async function daggerCommand(op, key) {
     if (op === "start") { daggerOwner = reply.owner; daggerSequence = 0; }
     else daggerSequence += 1;
     await refreshState();
-  } catch (error) { toast(error.message, true); }
+  } catch (error) {
+    const text = String(error.message);
+    if (op === "start" && !retried && /stale/.test(text)) {
+      // The feedback had not settled when the request landed: one silent automatic retry after
+      // 300 ms; only a second failure is shown to the operator.
+      setTimeout(() => { daggerCommand("start", key, true); }, 300);
+    } else {
+      toast(daggerErrorText(text), true);
+    }
+  }
   finally { pending.delete("dagger-start"); render(); }
 }
 $("dagger-start").addEventListener("click", () => daggerCommand("start"));
@@ -609,6 +635,54 @@ $("dagger-finish").addEventListener("click", () => daggerCommand("finish"));
 // The review of a finished takeover's recording: both recorded camera streams side by side, the
 // frame each recorded row shows, and the one decision the recording takes. The block is hidden
 // until there is a recording to decide; nothing is fetched while it is hidden.
+function daggerStatus(dg, review, graspText) {
+  const number_ = (value, digits = 2) => (value == null || Number.isNaN(Number(value)) ? "—" : Number(value).toFixed(digits));
+  if (!dg?.available) {
+    if (dg?.review_orphan) {
+      return `上次运行有一条未处理的接管录制（${dg.review_orphan.frames ?? "?"} 帧，未归档）。事后归档：${dg.review_orphan.command}`;
+    }
+    return dg?.error || "G7 手部接管未启用";
+  }
+  const glove = `手套闭合量 ${number_(dg.glove?.closure)}（指尖 ${number_(dg.glove?.aperture_mm, 1)} mm）· 手爪闭合量 ${number_(dg.hand_closure)}`;
+  const modeKeys = "模式键 1 自由、2 HAND、3 CLAW、5 PINCH、6 双指。";
+  const gap = dg.home_gap_rad != null ? `（还差 ${(dg.home_gap_rad * 180 / Math.PI).toFixed(1)}°）` : "";
+  const prefix = dg.simulation === false ? "实物 · " : "离线模拟 · ";
+  if (dg.phase === "finished") {
+    if (review) {
+      const outcome = review.decision === "kept"
+        ? `已保留 · 已保存到 ${review.raw_episode || ""}`
+        : review.decision === "discarded" ? `已丢弃 · ${dg.rows} 帧`
+        : review.state === "finalizing" ? "录制已结束，正在准备审查…"
+        : review.state === "archiving" ? "正在归档…"
+        : review.state === "review" ? `等待审查 · ${dg.rows} 帧`
+        : review.state === "keep_failed" ? `归档失败：${review.reason || "请查看日志"}`
+        : "录制已结束，正在准备审查…";
+      return `${dg.finish?.trigger === "manual" ? "手动" : "自动"}结束录制 · ${outcome}`;
+    }
+    // review 还没出来（finalize 尚未在 runner 侧完成）：同样停在“准备审查”。
+    return dg.rows > 0
+      ? `${prefix}录制已结束，正在准备审查…`
+      : `${prefix}接管已结束：没有有效纠正，未产生录制。`;
+  }
+  if (dg.phase === "idle") {
+    const refused = dg.simulation === false && dg.refused ? `上次接管被拒：${dg.refused}。` : "";
+    return `${prefix}${refused}${glove} · 录制 ${dg.rows} 帧。按 A 接管，首次有效纠正开录；${modeKeys} 点“任务完成”→ 等臂回到初始位置 → 按 2（按的时候保持手静止约 1 秒）自动结束进入审查；任何时候可点“手动结束 DAgger 录制”。${graspText}`;
+  }
+  if (dg.phase === "waiting") return `${prefix}接管启动中…`;
+  if (dg.phase === "armed") return `${prefix}已接管，还没有有效纠正；手产生动作后开始录制。${glove} · ${modeKeys}`;
+  if (dg.phase === "correcting") {
+    return `${prefix}纠正中 · 录制 ${dg.rows} 帧 · ${glove} · 点“任务完成”后等臂回到初始位置按 2 结束；也可点“手动结束 DAgger 录制”。`;
+  }
+  if (dg.phase === "returning") {
+    return `${prefix}已点“任务完成”：等机械臂回到初始位置${gap}，回位后按 2 结束；也可点“手动结束 DAgger 录制”。`;
+  }
+  if (dg.phase === "mode_switching" || dg.phase === "switching") {
+    return `${prefix}正在切换手型…（切换完成前数字键不受理）`;
+  }
+  if (dg.phase === "confirmed") return `${prefix}已切到手型，正在结束录制…`;
+  return `${prefix}${dg.phase}`;
+}
+
 function renderReview(dg, review) {
   const shown = Boolean(online && dg?.available && dg.state === "running" && review && !review.decision);
   $("dagger-review").hidden = !shown;
@@ -839,8 +913,9 @@ $("dagger-copy-path").addEventListener("click", async () => {
   }
 });
 $("dagger-focus").addEventListener("click", () => {
-  daggerKeyboard = true;
-  $("dagger-controls").focus();
+  daggerKeyboard = !daggerKeyboard;
+  $("dagger-focus").textContent = daggerKeyboard ? "停用手型数字键" : "启用手型数字键";
+  if (daggerKeyboard) $("dagger-controls").focus();
 });
 window.addEventListener("keydown", (event) => {
   const target = event.target;
@@ -852,17 +927,27 @@ window.addEventListener("keydown", (event) => {
     daggerCommand("start");
     return;
   }
-  if (!daggerKeyboard || !daggerOwner ||
-      !$("dagger-controls").contains(target) || !["armed", "correcting", "returning"].includes(state?.dagger?.phase)) return;
+  // Once enabled the keys stay enabled until the takeover ends or the button toggles them off;
+  // whether a key applies right now is the runner's call, and its reply is shown.
+  if (!daggerKeyboard || !daggerOwner) return;
   if (event.key === "4") { event.preventDefault(); toast("4 为脚本控制源，不适用于 G7 手部接管", true); return; }
   if (["1","2","3","5","6"].includes(event.key)) { event.preventDefault(); daggerCommand("key", event.key); }
 });
 const daggerSimulation = () => Boolean(state?.dagger?.available) && state.dagger.simulation !== false;
 $("robot-stop").addEventListener("click", async () => {
-  // A recording that still waits for its operator is offered before the stop: 确定 deletes it and
-  // stops; 取消 goes back to the review. The stop itself is never refused.
-  const review = state?.dagger?.available ? state.dagger.review : null;
-  const waiting = review && !review.decision;
+  // Two offers before a stop, both optional to answer: a takeover still recording (确定 deletes
+  // this run's episodes and stops), and a finished recording still waiting for its review. The
+  // stop itself is never refused.
+  const dg = state?.dagger?.available ? state.dagger : null;
+  const review = dg?.review ?? null;
+  const waiting = Boolean(review && !review.decision);
+  const recording = Boolean(dg && dg.simulation === false && dg.phase !== "finished" && !review && dg.rows > 0);
+  let deleteEpisode = false;
+  if (recording && typeof window.confirm === "function"
+      && !window.confirm(`有 1 条接管录制尚未结束（${dg.rows} 帧）。确定 = 停止并删除这条录制；取消 = 回到页面先结束录制（任务完成后按 2，或点“手动结束 DAgger 录制”）`)) {
+    return;
+  }
+  deleteEpisode = recording;
   if (waiting && typeof window.confirm === "function") {
     const deletable = ["review", "unkeepable", "keep_failed", "discard_failed"].includes(review.state);
     const message = deletable
@@ -872,8 +957,8 @@ $("robot-stop").addEventListener("click", async () => {
     if (deletable) await daggerCommand("discard");
   }
   if (!waiting) {
-    return mutate("robot-stop", "/api/robot/stop", {},
-      state?.dagger?.simulation === false ? "接管录制已关闭，正在退出真机客户端"
+    return mutate("robot-stop", "/api/robot/stop", deleteEpisode ? { delete_episode: true } : {},
+      state?.dagger?.simulation === false ? (deleteEpisode ? "已删除未结束的录制，正在退出真机客户端" : "接管录制已关闭，正在退出真机客户端")
         : daggerSimulation() ? "模拟执行已停止" : "已发送 Ctrl-C，正在退出真机客户端");
   }
   return mutate("robot-stop", "/api/robot/stop", {},
@@ -919,12 +1004,31 @@ for (const link of document.querySelectorAll(".nav-link")) link.addEventListener
 $("robot").querySelector("details").addEventListener("toggle", () => requestAnimationFrame(drawChart));
 window.addEventListener("resize", drawChart);
 
+let stateInFlight = false;
+let lastLogRefresh = 0;
+
+function takeoverActive() {
+  if (pending.size > 0) return true;
+  const dg = state?.dagger;
+  if (!dg?.available) return false;
+  if (["waiting", "armed", "correcting", "returning", "mode_switching", "switching", "confirmed"].includes(dg.phase)) return true;
+  return Boolean(dg.review && !dg.review.decision);
+}
+
 async function poll() {
-  await refreshState();
-  if (online) {
-    try { await refreshLogs(); } catch (_) { /* Next poll retries. */ }
+  if (!stateInFlight) {
+    stateInFlight = true;
+    try {
+      await refreshState();
+    } finally {
+      stateInFlight = false;
+    }
+    if (online && Date.now() - lastLogRefresh >= 1000) {
+      lastLogRefresh = Date.now();
+      try { await refreshLogs(); } catch (_) { /* Next poll retries. */ }
+    }
   }
-  setTimeout(poll, 1000);
+  setTimeout(poll, takeoverActive() ? 250 : 1000);
 }
 
 async function init() {

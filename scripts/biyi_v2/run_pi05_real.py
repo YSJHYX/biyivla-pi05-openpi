@@ -40,6 +40,11 @@ def build_arg_parser():
     parser.add_argument("--arm-port", type=int, default=8080)
     parser.add_argument("--hand-port", default="/dev/ttyUSB0")
     parser.add_argument("--hand-baudrate", type=int, default=1_000_000)
+    parser.add_argument(
+        "--station-lock",
+        action="store_true",
+        help="取工位运动锁（工位负责人的显式选择；默认不取，不检查其他发送方、重启与手已停）",
+    )
     parser.add_argument("--hand-sdk-dir", type=Path, default=None)
     parser.add_argument("--control-hz", type=float, default=30.0)
     parser.add_argument("--request-interval", type=int, default=10)

@@ -64,8 +64,12 @@ class LoopRunner(Runner):
         fresh = sample is not None and 0 <= time.monotonic_ns() - sample.received_monotonic_ns <= 100_000_000
         result.update(production_loop_mock=True, at_home=self.at_home)
         result["can_start"] &= fresh
-        result["can_finish"] = bool(self.hook and self.hook.rows and self.session.phase != "finished")
+        result["can_finish"] = bool(self.hook and self.session.phase != "finished")
         result["review"] = None if self.review is None else self.review.snapshot()
+        # The page uses the same fields on both runners (refresh resume, refusal notices).
+        result["sequence"] = self.sequence
+        result["refusals"] = 0
+        result["home_gap_rad"] = float(np.max(np.abs(self.feedback.state[:6] - self.home)))
         return result
 
     def request(self, message):

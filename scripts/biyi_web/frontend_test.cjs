@@ -248,7 +248,8 @@ for (const key of ["1","2","3","5","6"]) test(`G7 mode key ${key} stays scoped t
   ui.run('daggerOwner="owner"; daggerCommand=(op,key)=>{ $("dagger-status").sent={op,key}; }');
   ui.get("dagger-focus").listeners.click();
   const event={key,target:ui.get("dagger-controls"),preventDefault(){}};
-  for (const target of [{tagName:"INPUT"},{tagName:"TEXTAREA"},{tagName:"SELECT"},{isContentEditable:true},{}]) ui.key({...event,target});
+  // 输入类焦点仍吞掉按键；启用后普通焦点（含面板外）不再被页面拦截，由执行端裁决。
+  for (const target of [{tagName:"INPUT"},{tagName:"TEXTAREA"},{tagName:"SELECT"},{isContentEditable:true}]) ui.key({...event,target});
   assert.equal(ui.get("dagger-status").sent,undefined);
   ui.key(event);
   assert.equal(ui.get("dagger-status").sent.key,key);
