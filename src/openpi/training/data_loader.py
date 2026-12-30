@@ -1,3 +1,4 @@
+# Modified by Hangzhou HeymanDex Technology Co., Ltd. for BiyiVLA integration; Apache-2.0 retained.
 from collections.abc import Iterator, Sequence
 import dataclasses
 import json

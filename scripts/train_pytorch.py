@@ -1,3 +1,4 @@
+# Modified by Hangzhou HeymanDex Technology Co., Ltd. for BiyiVLA integration; Apache-2.0 retained.
 """
 PyTorch training entrypoint for PI0/PI05 with multi-GPU and multi-node (DDP) support.
 This script mirrors the behavior of the JAX trainer (`scripts/train.py`) but runs

@@ -808,3 +808,11 @@ CI（`.github/workflows/`）：向 `main` 推送或提 PR 时跑 `pre-commit`（
 - `docs/docker.md`、`docs/norm_stats.md`、`docs/remote_inference.md`（上游的 Docker 安装、归一化统计、远程推理协议说明；`remote_inference.md` 是本仓 WebSocket 模型服务的协议来源）
 - `examples/*/README.md`（上游的 ALOHA、DROID、LIBERO、UR5、simple_client 示例；`examples/droid/README_train.md` 被 `data_loader.py` 的注释引用）
 - `docs/experiments/2026-10-28-stage1/`：Stage-1 实验用过的云端脚本存档（带清单与哈希），不属于使用说明。
+
+## License and attribution / 许可与归属
+
+This fork is based on [Physical Intelligence's openpi](https://github.com/Physical-Intelligence/openpi). The existing [Apache License 2.0](LICENSE), [LICENSE_GEMMA.txt](LICENSE_GEMMA.txt), and upstream notices are retained unchanged. Copyright © 2026 Hangzhou HeymanDex Technology Co., Ltd. applies only to company-owned modifications; no third-party ownership is claimed and no proprietary restriction is added to Apache-licensed code.
+
+Modified for HeymanDex / BiyiVLA: this README and the upstream files carrying modification notices include the local training, normalization, policy, streaming and project-configuration integrations. These notices identify changes under Apache-2.0 §4(b); they do not replace upstream attribution. The shared `src/openpi/training/source_contract.py` retains all existing valid grants.
+
+No model weights or checkpoints are hosted in this GitHub repository, and this update introduces no new weight license. Code licensing does not determine the terms of separately hosted weights (including Hugging Face releases), datasets, CAD, SDK assets or company trademarks; those are outside this code-license update and retain their own applicable terms.

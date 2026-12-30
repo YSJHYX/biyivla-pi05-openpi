@@ -1,3 +1,4 @@
+# Modified by Hangzhou HeymanDex Technology Co., Ltd. for BiyiVLA integration; Apache-2.0 retained.
 exclude: ^(?:third_party/|docs/experiments/2026-10-28-stage1/cloud_sources/)
 
 repos:

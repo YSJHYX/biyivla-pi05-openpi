@@ -1,3 +1,4 @@
+# Modified by Hangzhou HeymanDex Technology Co., Ltd. for BiyiVLA integration; Apache-2.0 retained.
 """Compute normalization statistics for a config.
 
 This script is used to compute the normalization statistics for a given config. It

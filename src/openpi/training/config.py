@@ -1,3 +1,4 @@
+# Modified by Hangzhou HeymanDex Technology Co., Ltd. for BiyiVLA integration; Apache-2.0 retained.
 """See _CONFIGS for the list of available configs."""
 
 import abc
